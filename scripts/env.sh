@@ -116,3 +116,17 @@ xdnotify() {
 	[ -n "${NTFY_URL:-}" ] || return 0
 	curl -s ${NTFY_TOKEN:+-H "Authorization: Bearer $NTFY_TOKEN"} -d "$1" "$NTFY_URL" >/dev/null 2>&1 || true
 }
+
+# Refuse to act on anything that is not the XD+. ANDROID_SERIAL already pins
+# every adb/fastboot call, but the serial this device reports is MediaTek's
+# unprogrammed placeholder and is NOT unique to it, so confirm the product
+# before anything destructive. Returns 1 and prints what it found on a mismatch.
+xdplus_assert_device() {
+	local p
+	p=$(adb ${ANDROID_SERIAL:+-s "$ANDROID_SERIAL"} shell getprop ro.build.product 2>/dev/null | tr -d '\r')
+	if [ "$p" != "${XDPRODUCT:-xdplus}" ]; then
+		echo "NOT-XDPLUS: ro.build.product='$p' on serial '${ANDROID_SERIAL:-<unset>}'" >&2
+		return 1
+	fi
+	return 0
+}
