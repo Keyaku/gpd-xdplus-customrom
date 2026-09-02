@@ -114,7 +114,13 @@ xddtb_check() {
 # notifier must never fail a build.
 xdnotify() {
 	[ -n "${NTFY_URL:-}" ] || return 0
-	curl -s ${NTFY_TOKEN:+-H "Authorization: Bearer $NTFY_TOKEN"} -d "$1" "$NTFY_URL" >/dev/null 2>&1 || true
+	# Branch rather than ${NTFY_TOKEN:+-H "..."}: zsh keeps that alternate as one
+	# word, so curl gets a malformed header and the server answers 403.
+	if [ -n "${NTFY_TOKEN:-}" ]; then
+		curl -s -H "Authorization: Bearer $NTFY_TOKEN" -d "$1" "$NTFY_URL" >/dev/null 2>&1 || true
+	else
+		curl -s -d "$1" "$NTFY_URL" >/dev/null 2>&1 || true
+	fi
 }
 
 # Refuse to act on anything that is not the XD+. ANDROID_SERIAL already pins
