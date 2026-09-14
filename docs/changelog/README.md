@@ -4,6 +4,7 @@ One file per release, newest first. Each file reads top-to-bottom as newest-firs
 
 | Version | Date | Notes |
 |---|---|---|
+| [20260914](20260914.md) | 2026-09-14 | Our own display composer, 4K30 and a full-rate mirror, WPA3-SAE, real sleep, an SELinux page, a smaller image. |
 | [20260817](20260817.md) | 2026-08-17 | Encrypted `/data`, landscape by default, HDMI mirroring with sound, self-installing updates, SELinux policy. |
 | [20260804](20260804.md) | 2026-08-04 | First public release. |
 
@@ -33,7 +34,7 @@ One bullet per **category**, not per change — the list is a map of the release
 
 - **One section per category, in the same order as the list.** Subdivide with `###` only when a category holds several genuinely separate changes — [Display out](20260817.md#display-out) and [Vulkan](20260817.md#vulkan) do; the rest do not.
 - **A change belongs to exactly one section.** If it touches two, pick the one it is really about and mention it once. No `Fixes` or `Under the hood` catch-alls: something that fits nowhere is a sign the categories are wrong, not that a bin is needed.
-- **Say what the user sees first, then why.** Lead with what changed for someone using the device; the cause, if it is worth telling, goes after.
+- **Say what the user sees, and stop.** Lead with what changed for someone using the device. A cause earns a clause, not a paragraph: no mechanism walkthroughs, no account of how a fault was found, no reassurance about how much testing it had.
 - **Carry the caveats.** What is still broken, what needs a second zip, what takes effect only on the next boot — a section that fixed something is where the reader looks for what it did not fix.
 
 ### Writing rules

@@ -144,16 +144,21 @@ Not "not yet" — these are hardware or licensing walls with nothing behind them
 
 ### Known issues
 
-- **mini-HDMI output has rough edges.** Mirroring works, survives fullscreen apps, comes up on its own when you plug a cable in and carries sound — but bring-up occasionally needs a retry (reboot if it fails twice), and opening an app after the device has sat idle a while can freeze both pictures. "Tear down HDMI" in the GPD XD+ menu is the way out of both freezes. Games also run less smoothly while a monitor is attached, which is inherent to the way this chip mirrors.
-- **WPA3 / SAE will not connect.** The limit is in the MT6630 driver and firmware, not in the framework.
-- **SELinux runs permissive.** The device policy exists and enforcing has been verified with graphics, Vulkan, gameplay, codecs, Bluetooth, Wi-Fi and the Settings menu all working, but it is **not the default** and one blocker remains: the vendor sensor service is denied access to the accelerometer under enforcing, which silently disables auto-rotate until a reboot.
-- **Turning on `/data` encryption requires erasing `/data`.** Encryption ships and works, but there is no in-place conversion — an existing install has to be wiped to take it.
+- **The display composer is new code.** The software that drives the screen was replaced with our own implementation this release. It is in daily use and has been exercised hard, but it is younger than the binary it replaced — display faults are worth reporting with what you were doing at the time.
+- **mini-HDMI bring-up can need a retry.** Mirroring works, runs at full rate, survives fullscreen apps and carries sound, and connecting a cable usually brings it up on its own. When it does not, connect again, or use *Tear down HDMI* in the GPD XD+ menu and retry. A monitor that refuses a resolution you selected falls back to one it accepts for that session rather than staying black.
+- **A video leaving fullscreen can rarely come back black.** With the device held flat, un-fullscreening a video can put the app straight back into fullscreen with a black picture. It could not be reproduced with a capture running, so it ships as a known rare glitch.
+- **No gamepad button wakes the device**, including with the lid open — that is the fix for the shoulder buttons waking it inside a closed clamshell. The power button wakes it, and so does opening the lid.
+- **4K is 30 Hz only.** The transmitter cannot carry 4K60, and 1440p does not exist in this hardware's HDMI driver.
+- **SELinux runs permissive, by choice.** The device policy exists and enforcing has been verified with graphics, Vulkan, gameplay, codecs, Bluetooth, Wi-Fi and the settings menu working. It is not the default and will not be while the new display stack is settling; an opt-in toggle is in the GPD XD+ menu.
+- **Turning on `/data` encryption requires erasing `/data`.** Encryption ships and works, but there is no in-place conversion — an install from before release 2 has to be wiped to take it.
 - **Vulkan is 1.0.** The 2017 driver supports 1.0 completely and nothing newer; apps that require 1.1 or later, PCSX2 among them, need to stay on OpenGL.
 - **Widevine is brought up but only L3 is expected to work**, and L3 has not been verified against a real DRM service.
+- **Wi-Fi tethering does not work.** The supporting pieces ship, but the Wi-Fi chip's software cannot bring up an access-point interface alongside a client one.
+- **Connection stall detection does not work.** Android's check for a stalled network needs counters this kernel does not have.
 
 ### Milestones
 
-Roughly in the order they are likely to be attempted: make SELinux enforcing the default, which needs the sensor denial above solved; smooth out HDMI bring-up and the composer-side freeze that the mirror currently works around; and pushing the port up the LineageOS versions as far as 8.1-era blobs can be dragged.
+Roughly in the order they are likely to be attempted: settling the new display stack and then making SELinux enforcing the default, which is a decision waiting on that rather than on a missing fix; getting Wi-Fi tethering working, which needs the chip's software to run an access point and a client at once; and pushing the port up the LineageOS versions as far as 8.1-era blobs can be dragged.
 
 One quirk is worth stating up front, because it looks like a bug and is not:
 
