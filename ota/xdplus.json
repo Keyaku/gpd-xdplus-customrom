@@ -1,6 +1,15 @@
 {
   "response": [
     {
+      "datetime": 1789417503,
+      "filename": "lineage-18.1-20260914-UNOFFICIAL-xdplus.zip",
+      "id": "e0eb7e5df6672d9e4e659fc06c33b54e8081a11453133a1c15a65d9e42ce827a",
+      "romtype": "unofficial",
+      "size": 592607206,
+      "url": "https://github.com/Keyaku/gpd-xdplus-customrom/releases/download/20260914/lineage-18.1-20260914-UNOFFICIAL-xdplus.zip",
+      "version": "18.1"
+    },
+    {
       "datetime": 1787006261,
       "filename": "lineage-18.1-20260817-UNOFFICIAL-xdplus.zip",
       "id": "c6dfcfc4483a4af264bad100c273bd64dc7ba7bbe5a29ac3d980c011fc385790",
