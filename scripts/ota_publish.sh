@@ -12,7 +12,11 @@
 #   ota_publish.sh --github --dry-run          # print what would be published
 #   ota_publish.sh --github [--tag TAG] [--zip PATH] --writes-vendor [--push]
 #
-# ONE zip per release, and it is the inject_vendor.sh output: system, boot and
+# A/B builds: an A/B payload (no vendor, boot through its postinstall) goes to
+# ota/xdplus-ab.json; the migrate_ab.sh zip, which moves a full-zip device onto
+# the A/B layout, is a full zip and goes to ota/xdplus.json. --manifest overrides.
+#
+# Full-zip releases: ONE zip per release, and it is the inject_vendor.sh output: system, boot and
 # vendor in a single package, under the plain build name. A release used to carry
 # a second -CAMFREE asset beside a vendor-less build; that split only ever gave
 # the user a choice they could get wrong, and the Updater could not deliver the
@@ -33,16 +37,20 @@
 # ⚠️ Released builds are `user`, not `userdebug`. This script refuses to
 # publish anything else unless --allow-userdebug is given, because a debug
 # build handed out as a release ships an open adbd and a console.
-set -euo pipefail
+# env.sh probes adb and may return non-zero with the device away.
 source "$(dirname "$0")/env.sh"
+set -euo pipefail
 
 GH_REPO_DEFAULT="Keyaku/gpd-xdplus-customrom"
 GH_BRANCH_DEFAULT="main"
 GH_MANIFEST_DEFAULT="ota/xdplus.json"
+# A/B builds read their own manifest: a payload cannot install on a full-zip
+# device, nor a full zip through update_engine.
+GH_MANIFEST_AB="ota/xdplus-ab.json"
 
 ZIP="" WRITES_VENDOR="" URLBASE="" MERGE="" DATETIME="" VERSION="18.1" ROMTYPE="unofficial"
 GITHUB="" TAG="" PUSH="" ALLOW_USERDEBUG="" DRYRUN=""
-GH_REPO="$GH_REPO_DEFAULT" GH_BRANCH="$GH_BRANCH_DEFAULT" GH_MANIFEST="$GH_MANIFEST_DEFAULT"
+GH_REPO="$GH_REPO_DEFAULT" GH_BRANCH="$GH_BRANCH_DEFAULT" GH_MANIFEST=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--zip)         ZIP="$2"; shift 2;;
@@ -66,6 +74,11 @@ done
 
 [ -n "$ZIP" ] || ZIP="$XDZIP"   # env.sh: newest bacon zip by mtime
 [ -f "$ZIP" ] || { echo "ERROR: zip not found: $ZIP" >&2; exit 2; }
+if [ -z "$GH_MANIFEST" ]; then
+	if unzip -l "$ZIP" payload.bin >/dev/null 2>&1; then GH_MANIFEST="$GH_MANIFEST_AB"
+	else GH_MANIFEST="$GH_MANIFEST_DEFAULT"; fi
+fi
+echo "manifest: $GH_MANIFEST" >&2
 
 # A vendor-writing payload needs --writes-vendor, spelled out on the command line.
 # The published package is meant to write vendor, so this is not a prohibition --

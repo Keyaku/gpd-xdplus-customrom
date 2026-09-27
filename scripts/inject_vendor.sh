@@ -16,8 +16,9 @@
 # Usage: inject_vendor.sh [--zip IN.zip] [--vendor-img VIMG] [--out OUT.zip]
 #   defaults: --zip $XDZIP (newest bacon), vendor = camerafree backup,
 #             out = <in basename>-CAMFREE.zip in $XDOUT
-set -euo pipefail
+# env.sh probes adb and may return non-zero with the device away.
 source "$(dirname "$0")/env.sh"
+set -euo pipefail
 
 ZIP="$XDZIP"
 # The vendor image is now a BUILD PRODUCT of the tracked blob set, not a hand-baked
