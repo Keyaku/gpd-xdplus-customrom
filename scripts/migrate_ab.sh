@@ -8,7 +8,7 @@
 # recovery; every update after it is an A/B payload.
 #
 # It writes:
-#   system    <- super image: the build's system.img as system_a, empty system_b
+#   system    <- super image: the build's logical images as the _a slot, empty _b
 #   vendor    <- VIMG (writing vendor turns on file-based encryption)
 #   boot      <- the build's boot.img
 #   metadata  <- a fresh ext4 filesystem, for the update snapshots
@@ -63,18 +63,24 @@ GROUP_SIZE=$(mi "super_${GROUP}_group_size")
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-echo "super: $SUPER_SIZE bytes, group $GROUP of $GROUP_SIZE"
-"$HOSTBIN/simg2img" "$TF/IMAGES/system.img" "$WORK/system.raw" 2>/dev/null ||
-	cp "$TF/IMAGES/system.img" "$WORK/system.raw"
-SYS_SIZE=$(stat -c %s "$WORK/system.raw")
+PARTS=$(mi "super_${GROUP}_partition_list")
+[ -n "$PARTS" ] || PARTS=system
+echo "super: $SUPER_SIZE bytes, group $GROUP of $GROUP_SIZE: $PARTS"
+LPARGS=()
+for p in $PARTS; do
+	[ -f "$TF/IMAGES/$p.img" ] || { echo "ERROR: missing: $TF/IMAGES/$p.img" >&2; exit 2; }
+	"$HOSTBIN/simg2img" "$TF/IMAGES/$p.img" "$WORK/$p.raw" 2>/dev/null ||
+		cp "$TF/IMAGES/$p.img" "$WORK/$p.raw"
+	LPARGS+=(--partition "${p}_a:readonly:$(stat -c %s "$WORK/$p.raw"):${GROUP}_a"
+		--partition "${p}_b:readonly:0:${GROUP}_b" --image "${p}_a=$WORK/$p.raw")
+done
 "$HOSTBIN/lpmake" --metadata-size 65536 --metadata-slots 3 --virtual-ab \
 	--device "super:$SUPER_SIZE" --super-name super \
 	--group "${GROUP}_a:$GROUP_SIZE" --group "${GROUP}_b:$GROUP_SIZE" \
-	--partition "system_a:readonly:$SYS_SIZE:${GROUP}_a" \
-	--partition "system_b:readonly:0:${GROUP}_b" \
-	--image "system_a=$WORK/system.raw" --force-full-image \
-	--output "$WORK/super.img" >/dev/null 2>&1
-rm -f "$WORK/system.raw"
+	"${LPARGS[@]}" --force-full-image \
+	--output "$WORK/super.img" >/dev/null 2>&1 ||
+	{ echo "ERROR: lpmake failed" >&2; exit 4; }
+rm -f "$WORK"/*.raw
 cp "$TF/IMAGES/boot.img" "$WORK/boot.img"
 cp "$VIMG" "$WORK/vendor.img"
 
