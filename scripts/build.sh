@@ -87,6 +87,18 @@ XDVARIANT="${XDVARIANT:-$([ -n "${XDPLUS_RELEASE:-}" ] && echo user || echo user
 case "$XDVARIANT" in user|userdebug|eng) ;; *) echo "bad XDVARIANT: $XDVARIANT" >&2; exit 2;; esac
 echo "BUILD-VARIANT $XDVARIANT" >> "$XDLOG"
 
+# Host tools built from source (llvm-tblgen) want ncurses 5; modern hosts ship 6.
+# The shims live in out/, so recreate them after any wipe.
+NCURSES6=$(ldconfig -p 2>/dev/null | awk '/libncursesw\.so\.6 /{print $NF; exit}')
+if [ -n "$NCURSES6" ]; then
+	for d in "${OUT_DIR:-out}"/soong/host/linux-x86/lib64 "${OUT_DIR:-out}"/host/linux-x86/lib64; do
+		mkdir -p "$d"
+		for l in libncurses.so.5 libtinfo.so.5; do
+			[ -e "$d/$l" ] || ln -s "$NCURSES6" "$d/$l"
+		done
+	done
+fi
+
 {
 	source build/envsetup.sh
 	lunch "lineage_xdplus-$XDVARIANT"
