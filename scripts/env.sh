@@ -69,7 +69,7 @@ xdkernel_banner() {
 		    sys.exit(1)
 		o = zlib.decompressobj(31).decompress(d[i:])
 		# 6.x images also carry a placeholder banner with an empty build number.
-		b = re.findall(rb'Linux version [^\x00]{0,160}', o)
+		b = re.findall(rb'Linux version [^\x00\n]{0,256}', o)
 		b = [x for x in b if re.search(rb'#\d', x)] or b
 		print(b[0].decode() if b else '', end='')
 	PY
