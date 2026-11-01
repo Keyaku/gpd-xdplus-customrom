@@ -110,19 +110,34 @@ xddtb_check() {
 	return 1
 }
 
-# Optional push notification for long unattended runs. No-op unless NTFY_URL is
-# set — keep the URL and token in xdplus.env (gitignored), never in a script.
-# Any ntfy-compatible endpoint works; failures are swallowed on purpose, a dead
-# notifier must never fail a build.
+# xdnotify [title] <message>: optional push notification for unattended runs.
+# XDNOTIFY_CMD or NTFY_URL/NTFY_TOKEN come from xdplus.env, never a script. The
+# outcome goes to stderr; a dead notifier never fails a build.
 xdnotify() {
-	[ -n "${NTFY_URL:-}" ] || return 0
+	local title=xdplus msg=$1
+	[ $# -ge 2 ] && { title=$1; msg=$2; }
+	if [ -n "${XDNOTIFY_CMD:-}" ]; then
+		"$XDNOTIFY_CMD" "$title" "$msg" >&2
+		return
+	fi
+	if [ -z "${NTFY_URL:-}" ]; then
+		echo "xdnotify: NTFY_URL unset, not sent" >&2
+		return 0
+	fi
 	# Branch rather than ${NTFY_TOKEN:+-H "..."}: zsh keeps that alternate as one
 	# word, so curl gets a malformed header and the server answers 403.
+	local code
 	if [ -n "${NTFY_TOKEN:-}" ]; then
-		curl -s -H "Authorization: Bearer $NTFY_TOKEN" -d "$1" "$NTFY_URL" >/dev/null 2>&1 || true
+		code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $NTFY_TOKEN" -H "Title: $title" -d "$msg" "$NTFY_URL")
 	else
-		curl -s -d "$1" "$NTFY_URL" >/dev/null 2>&1 || true
+		code=$(curl -s -o /dev/null -w '%{http_code}' -H "Title: $title" -d "$msg" "$NTFY_URL")
 	fi
+	if [ "$code" = 200 ]; then
+		echo "xdnotify: delivered" >&2
+	else
+		echo "xdnotify: FAILED http $code" >&2
+	fi
+	return 0
 }
 
 # Refuse to act on anything that is not the XD+. ANDROID_SERIAL already pins
