@@ -15,6 +15,12 @@
 # A/B builds: an A/B payload (no vendor, boot through its postinstall) goes to
 # ota/xdplus-ab.json; the migrate_ab.sh zip, which moves a full-zip device onto
 # the A/B layout, is a full zip and goes to ota/xdplus.json. --manifest overrides.
+# The A/B manifest uses the Android 16 Updater's schema (a list of builds, each
+# with a files list); full zips keep the older {"response": [...]} schema.
+# A/B packages must be full ones from the signing pipeline: the Updater lists
+# only full builds, and an unsigned boot.img comes up unverified after the update.
+# The pipeline leaves target_files-*-signed.zip beside the package; without it
+# the script refuses unless --allow-unsigned-boot.
 #
 # Full-zip releases: ONE zip per release, and it is the inject_vendor.sh output: system, boot and
 # vendor in a single package, under the plain build name. A release used to carry
@@ -48,7 +54,8 @@ GH_MANIFEST_DEFAULT="ota/xdplus.json"
 # device, nor a full zip through update_engine.
 GH_MANIFEST_AB="ota/xdplus-ab.json"
 
-ZIP="" WRITES_VENDOR="" URLBASE="" MERGE="" DATETIME="" VERSION="18.1" ROMTYPE="unofficial"
+ZIP="" WRITES_VENDOR="" URLBASE="" MERGE="" DATETIME="" VERSION="" ROMTYPE="unofficial"
+ALLOW_UNSIGNED_BOOT=""
 GITHUB="" TAG="" PUSH="" ALLOW_USERDEBUG="" DRYRUN=""
 GH_REPO="$GH_REPO_DEFAULT" GH_BRANCH="$GH_BRANCH_DEFAULT" GH_MANIFEST=""
 while [ $# -gt 0 ]; do
@@ -67,6 +74,7 @@ while [ $# -gt 0 ]; do
 		--tag)         TAG="$2"; shift 2;;
 		--push)        PUSH=1; shift;;
 		--allow-userdebug) ALLOW_USERDEBUG=1; shift;;
+		--allow-unsigned-boot) ALLOW_UNSIGNED_BOOT=1; shift;;
 		--dry-run)     DRYRUN=1; shift;;
 		*) echo "unknown arg: $1" >&2; exit 2;;
 	esac
@@ -74,8 +82,10 @@ done
 
 [ -n "$ZIP" ] || ZIP="$XDZIP"   # env.sh: newest bacon zip by mtime
 [ -f "$ZIP" ] || { echo "ERROR: zip not found: $ZIP" >&2; exit 2; }
+AB=""
+unzip -l "$ZIP" payload.bin >/dev/null 2>&1 && AB=1
 if [ -z "$GH_MANIFEST" ]; then
-	if unzip -l "$ZIP" payload.bin >/dev/null 2>&1; then GH_MANIFEST="$GH_MANIFEST_AB"
+	if [ -n "$AB" ]; then GH_MANIFEST="$GH_MANIFEST_AB"
 	else GH_MANIFEST="$GH_MANIFEST_DEFAULT"; fi
 fi
 echo "manifest: $GH_MANIFEST" >&2
@@ -101,6 +111,9 @@ fi
 
 FN="$(basename "$ZIP")"
 SIZE="$(stat -c %s "$ZIP")"
+# lineage-<version>-<date>-<type>-<device>.zip; 18.1 for older names
+[ -n "$VERSION" ] || VERSION="$(echo "$FN" | sed -n 's/^lineage-\([0-9.]*\)-.*/\1/p')"
+[ -n "$VERSION" ] || VERSION="18.1"
 
 # --- variant gate -----------------------------------------------------------
 # The zip's own META-INF/com/android/metadata is authoritative: `post-build` is
@@ -120,6 +133,19 @@ if [ -n "$GITHUB" ]; then
 	elif [ "$BUILD_TYPE" != "user" ] && [ -z "$ALLOW_USERDEBUG" ]; then
 		echo "ERROR: $FN is a '$BUILD_TYPE' build; releases are 'user'." >&2
 		echo "       Rebuild with XDPLUS_RELEASE=1 (build.sh), or pass --allow-userdebug." >&2
+		exit 4
+	fi
+fi
+
+if [ -n "$AB" ]; then
+	if printf '%s\n' "$METADATA" | grep -q '^pre-build='; then
+		echo "ERROR: $FN is an incremental package; the Updater lists only full builds." >&2
+		exit 4
+	fi
+	if ! ls "$(dirname "$ZIP")"/target_files-*-signed.zip >/dev/null 2>&1 && [ -z "$ALLOW_UNSIGNED_BOOT" ]; then
+		echo "ERROR: no signed target-files beside $FN: it does not look like the output" >&2
+		echo "       of the signing pipeline, so its boot.img may be unsigned. Pass" >&2
+		echo "       --allow-unsigned-boot if you are certain." >&2
 		exit 4
 	fi
 fi
@@ -162,8 +188,51 @@ URL="$URLBASE/$FN"
 
 ENTRY_FN="$FN" ENTRY_SHA="$SHA" ENTRY_ROMTYPE="$ROMTYPE" ENTRY_SIZE="$SIZE" \
 ENTRY_URL="$URL" ENTRY_VERSION="$VERSION" ENTRY_DT="$DATETIME" ENTRY_MERGE="$MERGE" \
+ENTRY_AB="$AB" ENTRY_METADATA="$METADATA" \
 python3 - <<'PY'
 import json, os, sys
+
+def meta(key):
+	for line in os.environ["ENTRY_METADATA"].splitlines():
+		if line.startswith(key + "="):
+			return line.split("=", 1)[1]
+	return None
+
+merge = os.environ["ENTRY_MERGE"]
+if os.environ["ENTRY_AB"]:
+	# The Android 16 Updater's schema: a list, one build each, files[0] the package
+	f = {
+		"filename": os.environ["ENTRY_FN"],
+		"sha256":   os.environ["ENTRY_SHA"],
+		"size":     int(os.environ["ENTRY_SIZE"]),
+		"url":      os.environ["ENTRY_URL"],
+	}
+	if meta("post-security-patch-level"):
+		f["os_patch_level"] = meta("post-security-patch-level")
+	if meta("post-sdk-level"):
+		f["os_sdk_level"] = int(meta("post-sdk-level"))
+	if meta("ota-property-files"):
+		f["ota_property_files"] = meta("ota-property-files")
+	entry = {
+		"datetime": int(os.environ["ENTRY_DT"]),
+		"files":    [f],
+		"type":     os.environ["ENTRY_ROMTYPE"],
+		"version":  os.environ["ENTRY_VERSION"],
+	}
+	builds = []
+	if merge and os.path.exists(merge):
+		with open(merge) as fh:
+			builds = json.load(fh)
+	builds = [b for b in builds if b["files"][0]["filename"] != f["filename"]]
+	builds.insert(0, entry)
+	builds.sort(key=lambda b: b.get("datetime", 0), reverse=True)
+	out = json.dumps(builds, indent=2)
+	if merge:
+		with open(merge, "w") as fh:
+			fh.write(out + "\n")
+		sys.stderr.write(f"merged {f['filename']} into {merge} ({len(builds)} builds)\n")
+	print(out)
+	sys.exit(0)
 
 entry = {
 	"datetime": int(os.environ["ENTRY_DT"]),
@@ -175,7 +244,6 @@ entry = {
 	"version":  os.environ["ENTRY_VERSION"],
 }
 
-merge = os.environ["ENTRY_MERGE"]
 resp = []
 if merge and os.path.exists(merge):
 	with open(merge) as f:
@@ -214,18 +282,23 @@ fi
 # The release is created on first use and reused afterwards, so re-running with
 # the same tag replaces the asset rather than failing.
 echo "--- publishing to $GH_REPO release $TAG ---" >&2
+if [ -n "$AB" ]; then
+	PKG_NOTE="A full A/B update: Settings > System > System updates installs it on the other slot, keeping your data. Install per [docs/INSTALL.md](https://github.com/$GH_REPO/blob/$GH_BRANCH/docs/INSTALL.md)."
+else
+	PKG_NOTE="One zip, which writes \`system\`, \`boot\` and \`vendor\`. Install per [docs/INSTALL.md](https://github.com/$GH_REPO/blob/$GH_BRANCH/docs/INSTALL.md). It writes \`boot\`, so re-apply Magisk afterwards if you are rooted."
+fi
 if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
 	echo "release $TAG exists; uploading asset (clobbering any same-named one)" >&2
 else
 	# The release body is a pointer, not a second changelog: what shipped lives in
 	# docs/changelog/$TAG.md and is written once.
 	gh release create "$TAG" --repo "$GH_REPO" \
-		--title "LineageOS 18.1 for the GPD XD+ — $TAG" \
-		--notes "Unofficial LineageOS 18.1 build for the GPD XD+ (\`xdplus\`), \`user\` variant.
+		--title "LineageOS $VERSION for the GPD XD+ — $TAG" \
+		--notes "Unofficial LineageOS $VERSION build for the GPD XD+ (\`xdplus\`), \`user\` variant.
 
 **What is in this release: [the $TAG changelog](https://github.com/$GH_REPO/blob/$GH_BRANCH/docs/changelog/$TAG.md).**
 
-One zip, which writes \`system\`, \`boot\` and \`vendor\`. Install per [docs/INSTALL.md](https://github.com/$GH_REPO/blob/$GH_BRANCH/docs/INSTALL.md). It writes \`boot\`, so re-apply Magisk afterwards if you are rooted.
+$PKG_NOTE
 
 \`\`\`
 file    $FN
