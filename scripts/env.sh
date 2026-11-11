@@ -141,8 +141,8 @@ xdnotify() {
 }
 
 # Refuse to act on anything that is not the XD+. ANDROID_SERIAL already pins
-# every adb/fastboot call, but the serial this device reports is MediaTek's
-# unprogrammed placeholder and is NOT unique to it, so confirm the product
+# every adb/fastboot call, but LK, recovery and older kernels report MediaTek's
+# unprogrammed placeholder serial, which is NOT unique, so confirm the product
 # before anything destructive. Returns 1 and prints what it found on a mismatch.
 xdplus_assert_device() {
 	local p
