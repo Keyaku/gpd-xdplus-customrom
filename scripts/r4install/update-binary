@@ -154,10 +154,12 @@ if [ -n "$TEE" ]; then
 fi
 
 # --- fresh filesystems and slot records --------------------------------------
-ui "Formatting metadata, xdlog and userdata..."
-for p in "$META:metadata" "$XDLOG:xdlog" "$UDATA:userdata"; do
+ui "Formatting metadata and xdlog, wiping userdata..."
+for p in "$META:metadata" "$XDLOG:xdlog"; do
 	mke2fs -t ext4 -F -L "${p##*:}" "${p%%:*}" >/dev/null 2>&1 || die "cannot format ${p##*:}."
 done
+# A wiped userdata is formatted by the first boot, through its encryption.
+dd if=/dev/zero of="$UDATA" bs=1M count=16 conv=notrunc,fsync 2>/dev/null || die "cannot wipe userdata."
 # A/B slot records at 2 KiB and 32 KiB; the bootloader's environment and the
 # recovery message stay.
 for s in 1 16; do
