@@ -1,0 +1,128 @@
+#!/system/bin/bash
+# Release-4 installer, run by TWRP: moves an XD+ from the release-3 layout
+# (system, vendor, cache) to one super partition, and installs the build.
+# ERASES ALL USER DATA. Safe to flash again: on the release-4 layout it skips
+# the partition table and installs the build onto it.
+#
+# Order: every check first; then the partition table (written, read back and
+# re-read by the kernel); then userdata is formatted and holds super.img while
+# it is written; boot and logo are read back; metadata, xdlog and userdata are
+# formatted last, and the A/B slot records cleared.
+#
+# For a host dry run, XD_SIM overrides the disk, sysfs and /data paths.
+OUTFD=$2 ZIP=$3
+DISK=${XD_DISK:-/dev/block/mmcblk0}
+SYSBLK=${XD_SYSBLK:-/sys/class/block}
+DATA=${XD_DATA:-/data}
+T=${XD_TMP:-/tmp}/xdr4
+SUPER_BYTES=@SUPER_BYTES@
+BUILD=@BUILD@
+
+ui() { echo "ui_print $*" >&"$OUTFD" 2>/dev/null || echo "$*"; echo "ui_print" >&"$OUTFD" 2>/dev/null; }
+WROTE=
+die() {
+	ui "ERROR: $*"
+	if [ -n "$WROTE" ]; then ui "Installation stopped part-way: flash this zip again before rebooting."
+	else ui "Nothing was written."; fi
+	exit 1
+}
+sha() { sha256sum "$1" | cut -c1-64; }
+want() { sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$T/SHA256SUMS"; }
+
+# PARTNAME -> /dev node, from sysfs: independent of TWRP's by-name links.
+pdev() {
+	local u
+	for u in "$SYSBLK"/mmcblk0p*/uevent; do
+		grep -qx "PARTNAME=$1" "$u" && { echo "${XD_DEVDIR:-/dev/block}/$(basename "$(dirname "$u")")"; return 0; }
+	done
+	return 1
+}
+psize() { echo $(($(cat "$SYSBLK/$(basename "$1")/size") * 512)); }
+
+ui "GPD XD+ release 4 installer ($BUILD)"
+ui "This erases everything on the device."
+
+# --- checks, nothing written yet ---------------------------------------------
+dev=$(getprop ro.product.device) prod=$(getprop ro.build.product)
+[ "$dev" = xdplus ] || [ "$prod" = xdplus ] || die "this package is for the GPD XD+ (xdplus), not '$dev'."
+cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+[ -z "$cap" ] || [ "$cap" -ge 30 ] || die "charge the battery to 30 % first (now $cap %)."
+rm -rf "$T"; mkdir -p "$T"
+unzip -o -q "$ZIP" gpt_layout.sh SHA256SUMS -d "$T" || die "cannot read the package."
+[ "$(want gpt_layout.sh)" = "$(sha "$T/gpt_layout.sh")" ] || die "the package is damaged (gpt_layout.sh)."
+for f in boot.img logo.bin; do
+	[ "$(unzip -p "$ZIP" "$f" | sha256sum | cut -c1-64)" = "$(want "$f")" ] || die "the package is damaged ($f)."
+done
+layout=$(bash "$T/gpt_layout.sh" state "$DISK") || die "cannot read the partition table."
+ui "Partition layout: $layout"
+
+# --- partition table ---------------------------------------------------------
+if [ "$layout" = r3 ]; then
+	bash "$T/gpt_layout.sh" to-r4 "$DISK" "$T/gpt-new.bin" --super-bytes "$SUPER_BYTES" ||
+		die "cannot compute the new partition table."
+	dd if="$DISK" of="$T/gpt-old.bin" bs=512 count=34 2>/dev/null
+	ui "Old partition table saved to $T/gpt-old.bin (lost on reboot)."
+	for m in /system_root /system /vendor /cache /data /sdcard /product /system_ext /metadata; do
+		umount "$m" 2>/dev/null
+	done
+	ui "Writing the new partition table..."
+	dd if="$T/gpt-new.bin" of="$DISK" bs=512 count=34 conv=notrunc,fsync 2>/dev/null
+	WROTE=1
+	dd if="$DISK" of="$T/gpt-read.bin" bs=512 count=34 2>/dev/null
+	cmp -s "$T/gpt-new.bin" "$T/gpt-read.bin" || {
+		dd if="$T/gpt-old.bin" of="$DISK" bs=512 count=34 conv=notrunc,fsync 2>/dev/null
+		die "the partition table did not read back; the old one was put back."
+	}
+	blockdev --rereadpt "$DISK" 2>/dev/null
+	sleep 2
+elif [ "$layout" != r4 ]; then
+	die "unknown partition layout; this device was changed by hand."
+fi
+
+SUPER=$(pdev super) && [ "$(psize "$SUPER")" -ge "$SUPER_BYTES" ] || {
+	ui "The new partition table is written, but TWRP still sees the old one."
+	ui "Reboot to recovery (Reboot > Recovery) and flash this zip again."
+	exit 1
+}
+BOOT=$(pdev boot) && LOGO=$(pdev logo) && PARA=$(pdev para) && META=$(pdev metadata) &&
+	XDLOG=$(pdev xdlog) && UDATA=$(pdev userdata) || die "a partition is missing."
+[ "$(psize "$LOGO")" -ge "$(unzip -p "$ZIP" logo.bin | wc -c)" ] || die "logo partition too small."
+
+# --- super, through userdata -------------------------------------------------
+umount "$DATA" 2>/dev/null
+WROTE=1
+ui "Formatting userdata..."
+mke2fs -t ext4 -F -L userdata "$UDATA" >/dev/null 2>&1 || die "cannot format userdata."
+mount -t ext4 "$UDATA" "$DATA" || die "cannot mount userdata."
+ui "Unpacking the system image..."
+unzip -o -q "$ZIP" super.img -d "$DATA" || die "cannot unpack super.img (out of space?)."
+[ "$(sha "$DATA/super.img")" = "$(want super.img)" ] || die "super.img unpacked damaged."
+ui "Writing super (several minutes)..."
+simg2img "$DATA/super.img" "$SUPER" || die "writing super failed."
+rm -f "$DATA/super.img"; umount "$DATA"
+
+# --- boot and logo, read back ------------------------------------------------
+put() {	# member device
+	local n
+	ui "Writing $1..."
+	unzip -p "$ZIP" "$1" | dd of="$2" bs=1M conv=fsync 2>/dev/null
+	n=$(unzip -p "$ZIP" "$1" | wc -c)
+	[ "$(head -c "$n" "$2" | sha256sum | cut -c1-64)" = "$(want "$1")" ] || die "$1 did not read back."
+}
+put boot.img "$BOOT"
+put logo.bin "$LOGO"
+
+# --- fresh filesystems and slot records --------------------------------------
+ui "Formatting metadata, xdlog and userdata..."
+for p in "$META:metadata" "$XDLOG:xdlog" "$UDATA:userdata"; do
+	mke2fs -t ext4 -F -L "${p##*:}" "${p%%:*}" >/dev/null 2>&1 || die "cannot format ${p##*:}."
+done
+# A/B slot records at 2 KiB and 32 KiB; the bootloader's environment and the
+# recovery message stay.
+for s in 1 16; do
+	dd if=/dev/zero of="$PARA" bs=2048 seek=$s count=1 conv=notrunc,fsync 2>/dev/null ||
+		die "cannot clear the slot records."
+done
+sync
+ui "Done. Reboot to System; the first boot takes several minutes."
+exit 0

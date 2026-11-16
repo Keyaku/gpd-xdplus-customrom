@@ -1,0 +1,72 @@
+#!/system/bin/bash
+# Release-3 restore, run by TWRP: puts the release-3 partition table back
+# (system, vendor, cache) on an XD+ that runs the release-4 layout, and formats
+# cache and userdata. ERASES ALL USER DATA. Flash a release-3 zip right after,
+# without rebooting: until then the device has no system to start.
+#
+# For a host dry run, XD_* override the disk, sysfs and device paths.
+OUTFD=$2 ZIP=$3
+DISK=${XD_DISK:-/dev/block/mmcblk0}
+SYSBLK=${XD_SYSBLK:-/sys/class/block}
+T=${XD_TMP:-/tmp}/xdr3
+
+ui() { echo "ui_print $*" >&"$OUTFD" 2>/dev/null || echo "$*"; echo "ui_print" >&"$OUTFD" 2>/dev/null; }
+WROTE=
+die() {
+	ui "ERROR: $*"
+	if [ -n "$WROTE" ]; then ui "Stopped part-way: flash this zip again before rebooting."
+	else ui "Nothing was written."; fi
+	exit 1
+}
+want() { sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$T/SHA256SUMS"; }
+pdev() {
+	local u
+	for u in "$SYSBLK"/mmcblk0p*/uevent; do
+		grep -qx "PARTNAME=$1" "$u" && { echo "${XD_DEVDIR:-/dev/block}/$(basename "$(dirname "$u")")"; return 0; }
+	done
+	return 1
+}
+
+ui "GPD XD+: back to the release-3 partition layout"
+ui "This erases everything on the device."
+dev=$(getprop ro.product.device) prod=$(getprop ro.build.product)
+[ "$dev" = xdplus ] || [ "$prod" = xdplus ] || die "this package is for the GPD XD+ (xdplus), not '$dev'."
+rm -rf "$T"; mkdir -p "$T"
+unzip -o -q "$ZIP" gpt_layout.sh SHA256SUMS -d "$T" || die "cannot read the package."
+[ "$(want gpt_layout.sh)" = "$(sha256sum "$T/gpt_layout.sh" | cut -c1-64)" ] || die "the package is damaged."
+layout=$(bash "$T/gpt_layout.sh" state "$DISK") || die "cannot read the partition table."
+ui "Partition layout: $layout"
+
+if [ "$layout" = r4 ]; then
+	bash "$T/gpt_layout.sh" to-r3 "$DISK" "$T/gpt-new.bin" || die "cannot compute the release-3 table."
+	for m in /system_root /system /vendor /cache /data /sdcard /product /system_ext /metadata; do
+		umount "$m" 2>/dev/null
+	done
+	ui "Writing the release-3 partition table..."
+	WROTE=1
+	dd if="$T/gpt-new.bin" of="$DISK" bs=512 count=34 conv=notrunc,fsync 2>/dev/null
+	dd if="$DISK" of="$T/gpt-read.bin" bs=512 count=34 2>/dev/null
+	cmp -s "$T/gpt-new.bin" "$T/gpt-read.bin" || die "the partition table did not read back."
+	blockdev --rereadpt "$DISK" 2>/dev/null
+	sleep 2
+elif [ "$layout" != r3 ]; then
+	die "unknown partition layout; this device was changed by hand."
+fi
+
+CACHE=$(pdev cache) && [ "$(cat "$SYSBLK/$(basename "$CACHE")/size")" = 819200 ] || {
+	ui "The release-3 table is written, but TWRP still sees the old one."
+	ui "Reboot to recovery (Reboot > Recovery) and flash this zip again."
+	exit 1
+}
+UDATA=$(pdev userdata) && PARA=$(pdev para) || die "a partition is missing."
+WROTE=1
+ui "Formatting cache and userdata..."
+mke2fs -t ext4 -F -L cache "$CACHE" >/dev/null 2>&1 || die "cannot format cache."
+mke2fs -t ext4 -F -L userdata "$UDATA" >/dev/null 2>&1 || die "cannot format userdata."
+for s in 1 16; do
+	dd if=/dev/zero of="$PARA" bs=2048 seek=$s count=1 conv=notrunc,fsync 2>/dev/null ||
+		die "cannot clear the slot records."
+done
+sync
+ui "Done. Now flash the release-3 zip, then the release-3 TWRP if you want its backups."
+exit 0
