@@ -68,5 +68,10 @@ for s in 1 16; do
 		die "cannot clear the slot records."
 done
 sync
+# Release 3 needs the stock TEE: tee1 identical to its stock mirror tee2.
+T1=$(pdev tee1) && T2=$(pdev tee2) && ! cmp -s "$T1" "$T2" && {
+	ui "NOTE: this device runs a switched TEE (OP-TEE); release 3 needs the stock one."
+	ui "Before rebooting, run 'install.sh --restore-tee' from the PC that installed release 4."
+}
 ui "Done. Now flash the release-3 zip, then the release-3 TWRP if you want its backups."
 exit 0

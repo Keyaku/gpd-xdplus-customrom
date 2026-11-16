@@ -18,6 +18,9 @@
 #   --keep-adb     leave the device in recovery at the end instead of rebooting.
 #   --backup-dir <dir>  where the boot-chain copy goes (layout packages only).
 #   -y             don't ask for confirmation.
+#   --restore-tee  no zip: only put the stock TEE back (see below).
+#   --tee-backup <dir>  the boot-chain copy to restore from (default: the oldest
+#                  usable one under --backup-dir for this device).
 #
 # A partition-layout package (the release-4 installer, or the way back to the
 # release-3 layout) is sent by ADB sideload instead: it erases internal storage,
@@ -27,11 +30,18 @@
 # --backup-dir (default ./xdplus-backup/<serial>/<time>); without that copy
 # there is no way back to the stock TEE, so a failed copy stops the install.
 #
+# After the way-back package, the script puts the stock TEE back when the device
+# was switched to OP-TEE: tee1 from the device's own stock mirror tee2, and the
+# preloader from that copy (a TEE switch zip's own backup folder also works).
+# It runs on the device, read back and rolled back on a mismatch. A device that
+# was never switched is left alone. Release 3 needs the stock TEE.
+#
 # This script does NOT flash TWRP and cannot install onto a stock device that has
 # no TWRP. See docs/INSTALL.md for how to get TWRP on via SP Flash Tool first.
 set -uo pipefail
 
 BACKUP_ROOT=./xdplus-backup
+TEE_BACKUP=""; RESTORE_TEE=0
 BOOTIMG=""; WIPE=0; ASSUME_YES=0; KEEP_ADB=0; ZIP=""
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -39,8 +49,10 @@ while [ $# -gt 0 ]; do
 		--wipe)     WIPE=1; shift;;
 		--keep-adb) KEEP_ADB=1; shift;;
 		--backup-dir) BACKUP_ROOT="$2"; shift 2;;
+		--tee-backup) TEE_BACKUP="$2"; shift 2;;
+		--restore-tee) RESTORE_TEE=1; shift;;
 		-y|--yes)   ASSUME_YES=1; shift;;
-		-h|--help)  sed -n '2,30p' "$0"; exit 0;;
+		-h|--help)  sed -n '2,40p' "$0"; exit 0;;
 		-*)         echo "unknown option: $1" >&2; exit 2;;
 		*)          ZIP="$1"; shift;;
 	esac
@@ -57,6 +69,16 @@ BYNAME_CANDIDATES="/dev/block/platform/soc/11230000.mmc/by-name /dev/block/platf
 step "Checking prerequisites"
 command -v adb      >/dev/null || die "adb not found. Install android-tools / platform-tools."
 command -v fastboot >/dev/null || die "fastboot not found. Install android-tools / platform-tools."
+[ -z "$TEE_BACKUP" ] || [ -d "$TEE_BACKUP" ] || die "--tee-backup: no such folder: $TEE_BACKUP"
+if [ "$RESTORE_TEE" -eq 1 ]; then
+	[ -z "$ZIP" ] || die "--restore-tee takes no zip."
+	echo "Puts the stock TEE back (tee1 and the preloader) if this device was switched to OP-TEE."
+	if [ "$ASSUME_YES" -ne 1 ]; then
+		printf 'Continue? [y/N] '
+		read -r ans
+		case "$ans" in y|Y|yes|YES) ;; *) echo "Aborted."; exit 1;; esac
+	fi
+else
 [ -n "$ZIP" ]  || die "no release zip given. Usage: $0 [options] <release.zip>"
 [ -f "$ZIP" ]  || die "release zip not found: $ZIP"
 # Listed once into a variable: under pipefail, `unzip | grep -q` can fail on SIGPIPE.
@@ -98,6 +120,7 @@ if [ "$ASSUME_YES" -ne 1 ]; then
 	printf 'Continue? [y/N] '
 	read -r ans
 	case "$ans" in y|Y|yes|YES) ;; *) echo "Aborted."; exit 1;; esac
+fi
 fi
 
 # --- route to recovery -------------------------------------------------------
@@ -178,6 +201,109 @@ backup_boot_chain() {
 	echo "boot chain copied to $dir ($(cat "$dir/STATE")). Keep this folder."
 }
 
+# A copy is usable for this device when its tee2 is the device's tee2, its tee1
+# was still stock (so its preloader is the stock one) and boot0 is a preloader.
+tee_copy_ok() {	# dir device-tee2-sha
+	local d=$1
+	[ -f "$d/boot0.img" ] && [ -f "$d/tee1.img" ] && [ -f "$d/tee2.img" ] || return 1
+	[ "$(head -c 9 "$d/boot0.img")" = EMMC_BOOT ] || return 1
+	[ "$(sha256sum < "$d/tee2.img" | cut -d' ' -f1)" = "$2" ] || return 1
+	cmp -s "$d/tee1.img" "$d/tee2.img"
+}
+
+# The device-side half: both writes with read-back, rolled back on a mismatch.
+# It runs detached, so a dropped cable cannot stop it between the two writes.
+TEE_RESTORE_SH='
+T1=$1 T2=$2 B0=$3 RO=$4 NEW=$5 NP=$6 W=/tmp/xdrs
+h() { dd if="$1" bs="$2" count=1 2>/dev/null | sha256sum | cut -d" " -f1; }
+end() { echo "$*" > $W.result; exit 0; }
+NT=$(blockdev --getsize64 "$T2" 2>/dev/null || stat -c %s "$T2")
+t2=$(h "$T2" $NT); want=$(h "$NEW" $NP)
+dd if="$T1" of=$W.tee1.old bs=$NT count=1 2>/dev/null
+dd if="$B0" of=$W.boot0.old bs=$NP count=1 2>/dev/null
+t1old=$(h $W.tee1.old $NT); plold=$(h $W.boot0.old $NP)
+[ "$t1old" = "$(h "$T1" $NT)" ] && [ "$plold" = "$(h "$B0" $NP)" ] || end "FAIL could not save the current tee1 and preloader; nothing was written"
+if [ "$t1old" != "$t2" ]; then
+	dd if="$T2" of="$T1" bs=$NT count=1 conv=notrunc 2>/dev/null; sync
+	if [ "$(h "$T1" $NT)" != "$t2" ]; then
+		dd if=$W.tee1.old of="$T1" bs=$NT count=1 conv=notrunc 2>/dev/null; sync
+		end "FAIL tee1 did not read back; the previous tee1 was put back and nothing else written"
+	fi
+fi
+if [ "$plold" != "$want" ]; then
+	echo 0 > "$RO" 2>/dev/null
+	dd if="$NEW" of="$B0" bs=$NP count=1 conv=notrunc 2>/dev/null; sync
+	if [ "$(h "$B0" $NP)" != "$want" ]; then
+		dd if=$W.boot0.old of="$B0" bs=$NP count=1 conv=notrunc 2>/dev/null
+		dd if=$W.tee1.old of="$T1" bs=$NT count=1 conv=notrunc 2>/dev/null; sync
+		echo 1 > "$RO" 2>/dev/null
+		[ "$(h "$B0" $NP)" = "$plold" ] && [ "$(h "$T1" $NT)" = "$t1old" ] \
+			&& end "FAIL the preloader did not read back; tee1 and the preloader were put back as they were" \
+			|| end "BRICK the preloader is neither the old nor the stock one"
+	fi
+	echo 1 > "$RO" 2>/dev/null
+fi
+end "OK"
+'
+
+restore_tee() {
+	local dir="" d serial sums t1 t2 np want pl cap st r
+	sums=$(adb shell "sha256sum $BYNAME/tee1 $BYNAME/tee2" 2>/dev/null | awk '{print $1}')
+	t1=$(sed -n 1p <<< "$sums"); t2=$(sed -n 2p <<< "$sums")
+	[ ${#t1} -eq 64 ] && [ ${#t2} -eq 64 ] || die "could not read tee1 and tee2 on the device."
+	if [ -n "$TEE_BACKUP" ]; then
+		tee_copy_ok "$TEE_BACKUP" "$t2" || die "$TEE_BACKUP is not a usable copy for this device: it needs boot0.img, tee1.img and tee2.img taken from this device before its TEE was switched."
+		dir=$TEE_BACKUP
+	else
+		serial=$(adb get-serialno 2>/dev/null | tr -dc 'A-Za-z0-9._-')
+		for d in "$BACKUP_ROOT/${serial:-unknown}"/*/; do
+			tee_copy_ok "$d" "$t2" && { dir=${d%/}; break; }
+		done
+	fi
+	if [ -z "$dir" ]; then
+		[ "$t1" = "$t2" ] && { echo "The TEE is stock (tee1 matches its mirror tee2); nothing to restore."; return 0; }
+		die "this device runs a switched TEE and no usable copy of its stock preloader was found under $BACKUP_ROOT. Pass --tee-backup <dir>: a folder this script made, or the xdplus-tee-backup-* folder the TEE switch zip wrote. Release 3 will not boot until the stock TEE is back."
+	fi
+	np=$(stat -c %s "$dir/boot0.img")
+	want=$(sha256sum < "$dir/boot0.img" | cut -d' ' -f1)
+	pl=$(adb shell "dd if=/dev/block/mmcblk0boot0 bs=$np count=1 2>/dev/null | sha256sum" 2>/dev/null | awk '{print $1}')
+	[ ${#pl} -eq 64 ] || die "could not read the preloader on the device."
+	if [ "$t1" = "$t2" ] && [ "$pl" = "$want" ]; then
+		echo "The TEE is already stock; nothing to restore."
+		return 0
+	fi
+	cap=$(adb shell cat /sys/class/power_supply/battery/capacity 2>/dev/null | tr -dc 0-9)
+	st=$(adb shell cat /sys/class/power_supply/battery/status 2>/dev/null | tr -d '\r')
+	[ "${cap:-0}" -ge 30 ] || [ "$st" = Charging ] || [ "$st" = Full ] \
+		|| die "charge to 30 % or plug in a charger first (battery ${cap:-?} %, $st)."
+	echo "restoring from $dir"
+	adb shell 'rm -f /tmp/xdrs.result; [ ! -e /tmp/xdrs.result ]' >/dev/null 2>&1 \
+		|| die "could not clear the previous restore result on the device; nothing was written."
+	adb push "$dir/boot0.img" /tmp/xdrs.boot0 >/dev/null 2>&1
+	[ "$(adb shell sha256sum /tmp/xdrs.boot0 2>/dev/null | awk '{print $1}')" = "$want" ] \
+		|| die "the preloader copy did not arrive intact; nothing was written. Re-run."
+	d=$(mktemp); printf '%s' "$TEE_RESTORE_SH" > "$d"
+	adb push "$d" /tmp/xdrs.sh >/dev/null 2>&1; rm -f "$d"
+	adb shell "\$(command -v setsid) sh /tmp/xdrs.sh $BYNAME/tee1 $BYNAME/tee2 /dev/block/mmcblk0boot0 /sys/block/mmcblk0boot0/force_ro /tmp/xdrs.boot0 $np </dev/null >/dev/null 2>&1 &" >/dev/null 2>&1
+	r=""; for _ in $(seq 1 60); do
+		r=$(adb shell cat /tmp/xdrs.result 2>/dev/null | tr -d '\r')
+		[ -n "$r" ] && break; sleep 3
+	done
+	case "$r" in
+		OK) echo "Stock TEE restored: tee1 and the preloader read back as stock." ;;
+		BRICK*) die "${r#BRICK }. DO NOT POWER OFF OR REBOOT. Re-run '$0 --restore-tee' now; if it fails again, the device needs the MediaTek boot-ROM route (mtkclient) to rewrite the preloader from $dir/boot0.img." ;;
+		FAIL*) die "${r#FAIL }. Re-run '$0 --restore-tee'." ;;
+		*) die "no answer from the device. Do not reboot: reconnect it and re-run '$0 --restore-tee', which checks what is on the device before writing." ;;
+	esac
+}
+
+if [ "$RESTORE_TEE" -eq 1 ]; then
+	step "Putting the stock TEE back"
+	restore_tee
+	echo "Done. The device is still in TWRP."
+	exit 0
+fi
+
 if [ "$LAYOUT" -eq 1 ]; then
 	step "Copying the boot chain to this PC (partition table, preloader, tee1, tee2)"
 	backup_boot_chain
@@ -193,6 +319,8 @@ if [ "$LAYOUT" -eq 1 ]; then
 	case "$verdict" in
 		done) ;;
 		restore-done)
+			step "Putting the stock TEE back if this device was switched"
+			restore_tee
 			echo
 			echo "Done: the release-3 partition layout is back and the device is empty."
 			echo "Now, without rebooting, install a release-3 zip:  $0 <release-3 zip>"

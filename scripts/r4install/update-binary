@@ -4,10 +4,12 @@
 # ERASES ALL USER DATA. Safe to flash again: on the release-4 layout it skips
 # the partition table and installs the build onto it.
 #
-# Order: every check first; then the partition table (written, read back and
-# re-read by the kernel); then userdata is formatted and holds super.img while
-# it is written; boot and logo are read back; metadata, xdlog and userdata are
-# formatted last, and the A/B slot records cleared.
+# Order: every check first (the TEE switch's included); then the partition
+# table (written, read back and re-read by the kernel); then userdata is
+# formatted and holds super.img while it is written; boot and logo are read
+# back; then the TEE switch to OP-TEE, when the package carries one (tee1, then
+# the preloader); metadata, xdlog and userdata are formatted last, and the A/B
+# slot records cleared.
 #
 # For a host dry run, XD_SIM overrides the disk, sysfs and /data paths.
 OUTFD=$2 ZIP=$3
@@ -27,7 +29,7 @@ die() {
 	exit 1
 }
 sha() { sha256sum "$1" | cut -c1-64; }
-want() { sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$T/SHA256SUMS"; }
+want() { sed -n "s|^\([0-9a-f]\{64\}\)  $1\$|\1|p" "$T/SHA256SUMS"; }
 
 # PARTNAME -> /dev node, from sysfs: independent of TWRP's by-name links.
 pdev() {
@@ -71,6 +73,19 @@ unzip -o -q "$ZIP" gpt_layout.sh SHA256SUMS -d "$T" || die "cannot read the pack
 for f in boot.img logo.bin; do
 	[ "$(unzip -p "$ZIP" "$f" | sha256sum | cut -c1-64)" = "$(want "$f")" ] || die "the package is damaged ($f)."
 done
+# The TEE switch: every member hash-checked, then its own checks (this
+# device's preloader and tee2 are the ones it was built for, battery).
+TEE=
+if unzip -l "$ZIP" 2>/dev/null | grep -q ' tee/switch\.sh$'; then
+	[ -n "$(want tee/switch.sh)" ] || die "the package is damaged (tee/switch.sh)."
+	unzip -o -q "$ZIP" 'tee/*' -d "$T" || die "cannot read the package (tee)."
+	for f in $(sed -n 's/^[0-9a-f]\{64\}  \(tee\/.*\)$/\1/p' "$T/SHA256SUMS"); do
+		[ "$(want "$f")" = "$(sha "$T/$f")" ] || die "the package is damaged ($f)."
+	done
+	TEE="env XDTEE_PAYLOAD=$T/tee XDTEE_TEE1=$(pdev tee1) XDTEE_TEE2=$(pdev tee2)"
+	$TEE XDTEE_CHECK=1 bash "$T/tee/switch.sh" 3 "$OUTFD" "" ||
+		die "this device's boot chain is not one the TEE switch knows."
+fi
 layout=$(bash "$T/gpt_layout.sh" state "$DISK") || die "cannot read the partition table."
 ui "Partition layout: $layout"
 
@@ -130,6 +145,13 @@ put() {	# member device
 }
 put boot.img "$BOOT"
 put logo.bin "$LOGO"
+
+# --- TEE: stock MediaTek TEE -> OP-TEE ---------------------------------------
+if [ -n "$TEE" ]; then
+	ui "Switching the TEE to OP-TEE (do not remove power)..."
+	$TEE XDTEE_BACKUP_DIR="$T/tee-backup" XDTEE_INSTALLER=1 bash "$T/tee/switch.sh" 3 "$OUTFD" "" ||
+		die "the TEE switch failed (see above)."
+fi
 
 # --- fresh filesystems and slot records --------------------------------------
 ui "Formatting metadata, xdlog and userdata..."

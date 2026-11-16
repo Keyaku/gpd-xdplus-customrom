@@ -8,12 +8,18 @@
 # checked against a hash fixed when the zip was built; anything unknown aborts
 # before the first write.
 #
-# Write order: vendor, tee1, preloader. Each partition is read back after the
-# write; a mismatch puts the previous content back and aborts.
+# Write order: vendor (if in the payload), tee1, preloader. Each is read back
+# after the write; a mismatch puts the previous content back and aborts.
 #
 # Usage (from TWRP): update-binary <api> <outfd> <zip>
 # Test hook: XDTEE_ROOT=<dir> runs against image files in <dir> instead of
 # block devices (boot0, tee1, tee2, vendor), with no battery or device checks.
+#
+# Inside the release-4 installer: XDTEE_PAYLOAD=<dir> takes the tee/ payload
+# from a directory, XDTEE_TEE1/XDTEE_TEE2 name the partitions, XDTEE_CHECK=1
+# stops after every check (nothing written), XDTEE_BACKUP_DIR sets the backup
+# folder and XDTEE_INSTALLER=1 drops the Format Data advice. A payload without
+# vendor.img (VENDOR_SHA empty) leaves vendor alone.
 
 OUTFD=$2
 ZIP=$3
@@ -35,7 +41,9 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 
 rm -rf "$W"
 mkdir -p "$W"
-if [ -n "$ZIP" ]; then
+if [ -n "$XDTEE_PAYLOAD" ]; then
+	cp -r "$XDTEE_PAYLOAD" "$W/tee" || die "no payload"
+elif [ -n "$ZIP" ]; then
 	unzip -o -q "$ZIP" 'tee/*' -d "$W" || die "cannot unpack the zip"
 else
 	cp -r "$(dirname "$0")/tee" "$W/" || die "no payload"
@@ -50,9 +58,10 @@ if [ -n "$XDTEE_ROOT" ]; then
 	FORCE_RO=$XDTEE_ROOT/force_ro
 else
 	BN=/dev/block/platform/mtk-msdc.0/11230000.MSDC0/by-name
+	[ -d "$BN" ] || BN=/dev/block/platform/soc/11230000.mmc/by-name
 	BOOT0=/dev/block/mmcblk0boot0
-	TEE1=$BN/tee1
-	TEE2=$BN/tee2
+	TEE1=${XDTEE_TEE1:-$BN/tee1}
+	TEE2=${XDTEE_TEE2:-$BN/tee2}
 	VENDOR=$BN/vendor
 	FORCE_RO=/sys/block/mmcblk0boot0/force_ro
 	dev=$(getprop ro.product.device)
@@ -81,22 +90,24 @@ dd if="$TEE2" of="$W/tee2.cur" bs=1048576 count=$((TEE_SIZE / 1048576)) 2>/dev/n
 # The shipped bodies must be the ones the hashes below were computed from.
 [ "$(sha "$W/tee/bl31.bin")" = "$BL31_SHA" ] || die "payload bl31.bin is corrupt"
 [ "$(sha "$W/tee/optee.bin")" = "$OPTEE_SHA" ] || die "payload optee.bin is corrupt"
-[ "$(sha "$W/tee/vendor.img")" = "$VENDOR_SHA" ] || die "payload vendor.img is corrupt"
-VSZ=$(stat -c %s "$W/tee/vendor.img")
+if [ -n "$VENDOR_SHA" ]; then
+	[ "$(sha "$W/tee/vendor.img")" = "$VENDOR_SHA" ] || die "payload vendor.img is corrupt"
+	VSZ=$(stat -c %s "$W/tee/vendor.img")
+fi
 
 # --- back up the irreplaceable partitions (real device only) ----------------
-if [ -z "$XDTEE_ROOT" ]; then
-	BK=""
-	for d in /external_sd /sdcard /data/media/0; do
+if [ -z "$XDTEE_CHECK" ] && { [ -z "$XDTEE_ROOT" ] || [ -n "$XDTEE_BACKUP_DIR" ]; }; then
+	BK=$XDTEE_BACKUP_DIR
+	[ -n "$BK" ] || for d in /external_sd /sdcard /data/media/0; do
 		[ -d "$d" ] && { BK="$d/xdplus-tee-backup-$(date +%Y%m%d-%H%M%S)"; break; }
 	done
 	[ -n "$BK" ] || die "no place to store the backup (no microSD or /data); refusing"
 	mkdir -p "$BK" || die "cannot create backup dir $BK"
-	say "backing up boot0, tee1, tee2 and vendor to $BK"
+	say "backing up boot0, tee1, tee2${VENDOR_SHA:+ and vendor} to $BK"
 	cp "$W/pl.cur" "$BK/boot0.img"
 	dd if="$TEE1" of="$BK/tee1.img" bs=1048576 count=$((TEE_SIZE / 1048576)) 2>/dev/null
 	cp "$W/tee2.cur" "$BK/tee2.img"
-	dd if="$VENDOR" of="$BK/vendor-before.img" bs=1 count="$VSZ" 2>/dev/null
+	[ -z "$VENDOR_SHA" ] || dd if="$VENDOR" of="$BK/vendor-before.img" bs=1 count="$VSZ" 2>/dev/null
 	sync
 	say "backup done; keep that folder until the switch is confirmed good"
 fi
@@ -125,6 +136,10 @@ while [ $# -ge 3 ]; do
 done
 [ "$(sha "$W/pl.new")" = "$PL_TO_SHA" ] ||
 	die "patched preloader does not match the expected image; not writing anything"
+if [ -n "$XDTEE_CHECK" ]; then
+	say "TEE switch checks passed; nothing written"
+	exit 0
+fi
 
 # --- write: vendor, then tee1, then preloader last --------------------------
 # Order matters: the preloader is the point of no return. vendor and tee1 are
@@ -136,12 +151,14 @@ restore() { # src dev — put the old content back, best effort
 	sync
 }
 
-say "writing vendor"
-dd if="$W/tee/vendor.img" of="$VENDOR" bs=1048576 conv=notrunc 2>/dev/null; sync
-dd if="$VENDOR" of="$W/vendor.rb" bs=1 count="$VSZ" 2>/dev/null
-if [ "$(sha "$W/vendor.rb")" != "$VENDOR_SHA" ]; then
-	[ -n "${BK:-}" ] && restore "$BK/vendor-before.img" "$VENDOR"
-	die "vendor read-back mismatch; restored and aborted"
+if [ -n "$VENDOR_SHA" ]; then
+	say "writing vendor"
+	dd if="$W/tee/vendor.img" of="$VENDOR" bs=1048576 conv=notrunc 2>/dev/null; sync
+	dd if="$VENDOR" of="$W/vendor.rb" bs=1 count="$VSZ" 2>/dev/null
+	if [ "$(sha "$W/vendor.rb")" != "$VENDOR_SHA" ]; then
+		[ -n "${BK:-}" ] && restore "$BK/vendor-before.img" "$VENDOR"
+		die "vendor read-back mismatch; restored and aborted"
+	fi
 fi
 
 say "writing tee1"
@@ -164,5 +181,6 @@ echo 1 > "$FORCE_RO" 2>/dev/null || true
 [ "$pl_ok" = 1 ] || die "preloader read-back mismatch; restored the original and aborted"
 
 say "TEE switch to $TARGET complete."
-say "Now use TWRP's Wipe -> Format Data: the TEE changed and the old encryption keys are gone."
+[ -n "$XDTEE_INSTALLER" ] ||
+	say "Now use TWRP's Wipe -> Format Data: the TEE changed and the old encryption keys are gone."
 exit 0

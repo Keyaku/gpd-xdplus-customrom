@@ -3,8 +3,9 @@
 # release-3 partition table (system, vendor, cache), erasing it; a release-3
 # zip is flashed right after. See r3restore/update-binary.
 #
-# A release-3 boot.img is not signed for the verified boot of release 4: on a
-# unit whose tee1 enforces it, the stock tee1 has to go back first.
+# Release 3 needs the stock MediaTek TEE. On a unit switched to OP-TEE,
+# install.sh puts it back after this zip, from the copy it took before
+# release 4; flashed by hand, the zip only says so.
 #
 # Usage: mkrestore_r3.sh [--out OUT.zip] [--unsigned]
 source "$(dirname "$0")/env.sh" >/dev/null 2>&1

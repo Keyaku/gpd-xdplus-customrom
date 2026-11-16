@@ -9,15 +9,19 @@
 # TWRP's unzip has no Zip64.
 #
 # Usage: mkinstall_r4.sh --target-files ZIP|DIR --logo LOGO.bin
+#            --tee-zip TEE_SWITCH.zip | --no-tee
 #            [--boot BOOT.img] [--out OUT.zip] [--unsigned]
 #   --boot defaults to the target-files' own boot.img; with XDVB_SIGN set to
 #   the boot signer, an unsigned boot.img is refused.
+#   --tee-zip: a TEE switch zip built without vendor; its payload and switch
+#   script go in tee/, and the installer moves the device to OP-TEE (the
+#   build's vendor has no MTEE client). --no-tee: units already switched.
 #   Host tools: XD_HOST_BIN (lpmake, simg2img), else $XDROOT/out/host.
 source "$(dirname "$0")/env.sh" >/dev/null 2>&1
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-TF= LOGO= BOOT= OUT= SIGN=1
+TF= LOGO= BOOT= OUT= SIGN=1 TEEZIP= NOTEE=
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--target-files) TF=$2; shift 2 ;;
@@ -25,10 +29,14 @@ while [ $# -gt 0 ]; do
 		--boot) BOOT=$2; shift 2 ;;
 		--out) OUT=$2; shift 2 ;;
 		--unsigned) SIGN=; shift ;;
+		--tee-zip) TEEZIP=$2; shift 2 ;;
+		--no-tee) NOTEE=1; shift ;;
 		*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac
 done
-[ -e "$TF" ] && [ -f "$LOGO" ] || { sed -n '12,17p' "$0"; exit 2; }
+[ -e "$TF" ] && [ -f "$LOGO" ] || { sed -n '12,21p' "$0"; exit 2; }
+[ -n "$TEEZIP$NOTEE" ] || { echo "ERROR: pass --tee-zip or --no-tee" >&2; exit 2; }
+[ -z "$TEEZIP" ] || [ -z "$NOTEE" ] || { echo "ERROR: --tee-zip and --no-tee" >&2; exit 2; }
 H=${XD_HOST_BIN:-${XDROOT:-}/out/host/linux-x86/bin}
 for t in lpmake simg2img; do [ -x "$H/$t" ] || { echo "ERROR: $H/$t missing (set XD_HOST_BIN)" >&2; exit 2; }; done
 
@@ -67,16 +75,24 @@ if [ -n "${XDVB_SIGN:-}" ] && [ "$(python3 "$XDVB_SIGN" mode --in "$W/pkg/boot.i
 fi
 cp "$LOGO" "$W/pkg/logo.bin"
 cp "$HERE/gpt_layout.sh" "$W/pkg/"
+MEMBERS="super.img boot.img logo.bin gpt_layout.sh"
+if [ -n "$TEEZIP" ]; then
+	unzip -q "$TEEZIP" 'tee/*' -d "$W/pkg" || { echo "ERROR: no tee/ payload in $TEEZIP" >&2; exit 3; }
+	grep -q '^TARGET=optee$' "$W/pkg/tee/tee.conf" || { echo "ERROR: not an OP-TEE switch payload" >&2; exit 3; }
+	grep -q '^VENDOR_SHA=$' "$W/pkg/tee/tee.conf" || { echo "ERROR: the TEE payload carries a vendor image; build it with --no-vendor" >&2; exit 3; }
+	cp "$HERE/tee_switch_device.sh" "$W/pkg/tee/switch.sh"
+	MEMBERS="$MEMBERS $(cd "$W/pkg" && find tee -type f | sort | tr '\n' ' ')"
+fi
 for f in "$W"/pkg/*; do
 	[ "$(stat -c %s "$f")" -lt 4294967296 ] || { echo "ERROR: $(basename "$f") reaches 4 GiB" >&2; exit 3; }
 done
-(cd "$W/pkg" && sha256sum super.img boot.img logo.bin gpt_layout.sh > SHA256SUMS)
+(cd "$W/pkg" && sha256sum $MEMBERS > SHA256SUMS)
 sed -e "s/@SUPER_BYTES@/$SS/" -e "s/@BUILD@/$BUILD/" "$HERE/r4install/update-binary" \
 	> "$W/pkg/META-INF/com/google/android/update-binary"
 echo "# shell installer: see update-binary" > "$W/pkg/META-INF/com/google/android/updater-script"
 
 OUT=${OUT:-$PWD/xdplus-release4-install-$BUILD.zip}
-(cd "$W/pkg" && zip -q -r "$W/unsigned.zip" META-INF SHA256SUMS gpt_layout.sh boot.img logo.bin super.img)
+(cd "$W/pkg" && zip -q -r "$W/unsigned.zip" META-INF SHA256SUMS gpt_layout.sh boot.img logo.bin super.img $([ -z "$TEEZIP" ] || echo tee))
 if [ -n "$SIGN" ]; then
 	SIGNAPK=$XDROOT/out/host/linux-x86/framework/signapk.jar
 	LIB=$XDROOT/out/host/linux-x86/lib64
@@ -85,5 +101,5 @@ if [ -n "$SIGN" ]; then
 else
 	cp "$W/unsigned.zip" "$OUT"
 fi
-echo "super: $SS bytes, group $G; build $BUILD"
+echo "super: $SS bytes, group $G; build $BUILD; TEE: ${TEEZIP:+OP-TEE switch $(sed -n 's/^TEE1_RESULT_SHA=//p' "$W/pkg/tee/tee.conf" | cut -c1-16)}${NOTEE:+none}"
 echo "OUT: $OUT ($(stat -c %s "$OUT") bytes)"
