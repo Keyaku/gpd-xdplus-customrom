@@ -18,6 +18,11 @@
 #   --keep-adb     leave the device in recovery at the end instead of rebooting.
 #   -y             don't ask for confirmation.
 #
+# A partition-layout package (the release-4 installer, or the way back to the
+# release-3 layout) is sent by ADB sideload instead: it erases internal storage,
+# so it must not live there. Such a package erases the device whatever --wipe
+# says, and --boot does not apply to it.
+#
 # This script does NOT flash TWRP and cannot install onto a stock device that has
 # no TWRP. See docs/INSTALL.md for how to get TWRP on via SP Flash Tool first.
 set -uo pipefail
@@ -50,6 +55,10 @@ command -v fastboot >/dev/null || die "fastboot not found. Install android-tools
 [ -f "$ZIP" ]  || die "release zip not found: $ZIP"
 unzip -l "$ZIP" 2>/dev/null | grep -q 'META-INF/com/google/android/updater-script' \
 	|| die "$ZIP does not look like a flashable ROM zip (no updater-script)."
+LAYOUT=0
+unzip -l "$ZIP" 2>/dev/null | grep -q ' gpt_layout\.sh$' && LAYOUT=1
+[ "$LAYOUT" -eq 1 ] && [ -n "$BOOTIMG" ] \
+	&& die "--boot does not apply to a partition-layout package."
 if [ -n "$BOOTIMG" ]; then
 	[ -f "$BOOTIMG" ] || die "boot image not found: $BOOTIMG"
 	head -c 8 "$BOOTIMG" | grep -q 'ANDROID!' || die "$BOOTIMG is not an Android boot image (missing ANDROID! magic)."
@@ -65,9 +74,19 @@ if [ -z "$BOOTIMG" ]; then
 	echo "      Magisk-patched boot.img."
 fi
 
+if [ "$LAYOUT" -eq 1 ]; then
+	echo
+	echo "This package CHANGES THE PARTITION LAYOUT and ERASES EVERYTHING on the device,"
+	echo "internal storage included. Back up first. It is sent by ADB sideload."
+fi
+
 if [ "$ASSUME_YES" -ne 1 ]; then
 	echo
-	echo "This will overwrite /system, /boot$([ $WIPE -eq 1 ] && echo ', and ERASE ALL USER DATA')."
+	if [ "$LAYOUT" -eq 1 ]; then
+		echo "This will erase the whole device."
+	else
+		echo "This will overwrite /system, /boot$([ $WIPE -eq 1 ] && echo ', and ERASE ALL USER DATA')."
+	fi
 	printf 'Continue? [y/N] '
 	read -r ans
 	case "$ans" in y|Y|yes|YES) ;; *) echo "Aborted."; exit 1;; esac
@@ -99,6 +118,62 @@ done
 [ -n "$BYNAME" ] || die "could not locate the by-name block device dir in TWRP."
 echo "by-name    : $BYNAME"
 
+# --- partition-layout package: ADB sideload ----------------------------------
+wait_recovery() {
+	for _ in $(seq 1 60); do adb devices | grep -q 'recovery$' && return 0; sleep 5; done
+	return 1
+}
+# One sideload pass; prints the package's verdict: done, restore-done, again, failed.
+sideload_once() {
+	local n0
+	n0=$(adb shell 'wc -l < /tmp/recovery.log' 2>/dev/null | tr -dc 0-9)
+	adb shell twrp sideload >/dev/null 2>&1
+	for _ in $(seq 1 30); do adb devices | grep -q 'sideload$' && break; sleep 2; done
+	adb devices | grep -q 'sideload$' || { echo failed; return; }
+	adb sideload "$ZIP" >&2
+	wait_recovery || { echo failed; return; }
+	local log
+	log=$(adb shell "tail -n +$(( ${n0:-0} + 1 )) /tmp/recovery.log" 2>/dev/null)
+	case "$log" in
+		*"TWRP still sees the old one"*) echo again ;;
+		*"Done. Reboot to System"*) echo done ;;
+		*"Done. Now flash the release-3 zip"*) echo restore-done ;;
+		*) echo failed ;;
+	esac
+}
+if [ "$LAYOUT" -eq 1 ]; then
+	step "Sending the package by ADB sideload (several minutes; do not unplug)"
+	verdict=$(sideload_once)
+	if [ "$verdict" = again ]; then
+		step "The new partition table needs a fresh TWRP: rebooting to recovery, then a second pass"
+		adb reboot recovery >/dev/null 2>&1
+		sleep 10
+		wait_recovery || die "device did not come back to TWRP. Boot it into recovery and re-run this script."
+		verdict=$(sideload_once)
+	fi
+	case "$verdict" in
+		done) ;;
+		restore-done)
+			echo
+			echo "Done: the release-3 partition layout is back and the device is empty."
+			echo "Now, without rebooting, install a release-3 zip:  $0 <release-3 zip>"
+			exit 0 ;;
+		*)
+			adb shell 'grep -E "ERROR|Installation stopped|Nothing was written" /tmp/recovery.log | tail -5' 2>/dev/null
+			die "the package reported a failure (above). Do not reboot to the system; re-run this script." ;;
+	esac
+	adb shell "dd if=/dev/zero of=$BYNAME/para bs=2048 count=1 conv=notrunc" >/dev/null 2>&1
+	if [ "$KEEP_ADB" -eq 1 ]; then
+		echo; echo "Done. Device left in TWRP (--keep-adb)."
+		exit 0
+	fi
+	step "Rebooting into the system"
+	adb shell twrp reboot system >/dev/null 2>&1
+	echo
+	echo "Done. The first boot after this takes several minutes."
+	exit 0
+fi
+
 # --- optional wipe -----------------------------------------------------------
 if [ "$WIPE" -eq 1 ]; then
 	step "Wiping /data and /cache"
@@ -107,6 +182,8 @@ if [ "$WIPE" -eq 1 ]; then
 fi
 
 # --- push + verify -----------------------------------------------------------
+# A freshly formatted /data (after a layout change) is not mounted yet.
+adb shell 'mountpoint -q /data || mount /data' >/dev/null 2>&1
 step "Pushing the release zip ($(du -h "$ZIP" | cut -f1))"
 H1=$(md5sum "$ZIP" | awk '{print $1}')
 OK=""

@@ -41,6 +41,8 @@ It talks to the MT8176 boot ROM, which answers on every power-up whether or not 
 | `--keep-adb` | Stay in TWRP at the end instead of rebooting. |
 | `-y` | Skip the confirmation prompt. |
 
+A partition-layout package (the release-4 installer from `mkinstall_r4.sh`, or the way back from `mkrestore_r3.sh`) is sent by ADB sideload rather than copied to internal storage, because it erases internal storage. It erases the whole device whatever `--wipe` says, refuses `--boot`, and if TWRP still sees the old partition table after the first pass, reboots to recovery and runs a second pass by itself.
+
 ## Optional: Widevine (Netflix and other DRM video)
 
 The ROM ships no Widevine engine: it is a closed Google binary we cannot redistribute, so DRM-protected video apps report it as unsupported. If you want it, `widevine.py` fetches one from Microsoft's own servers (the arm64 vendor image of Windows Subsystem for Android, ~23 MB read out of the package), checks it against pinned hashes, and installs it. It needs `python3`, `7z` and root on the device (`su` or adb as root):
