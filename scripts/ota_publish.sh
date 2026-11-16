@@ -148,6 +148,18 @@ if [ -n "$AB" ]; then
 		echo "       --allow-unsigned-boot if you are certain." >&2
 		exit 4
 	fi
+	# The postinstall refuses updates across the /data encryption line; a build
+	# without that guard could cross it and lose /data.
+	TF="$(dirname "$ZIP")/target_files-$(echo "$FN" | sed -n 's/^lineage-[0-9.]*-\([0-9]*\)-.*/\1/p')-signed.zip"
+	DOD="$(unzip -p "$TF" SYSTEM/bin/xdplus_postinstall.sh 2>/dev/null | sed -n 's/^DATA_ON_DM=//p' || true)"
+	case "$DOD" in
+	1) echo "note: /data on metadata encryption; devices without it refuse this update" >&2 ;;
+	0) echo "note: /data without metadata encryption; devices with it refuse this update" >&2 ;;
+	*)
+		echo "ERROR: $(basename "$TF") is missing or its postinstall has no /data guard;" >&2
+		echo "       publish only builds that refuse an update across the /data encryption line." >&2
+		exit 4 ;;
+	esac
 fi
 
 SHA="$(sha256sum "$ZIP" | awk '{print $1}')"
