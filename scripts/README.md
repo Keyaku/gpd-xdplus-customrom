@@ -39,9 +39,12 @@ It talks to the MT8176 boot ROM, which answers on every power-up whether or not 
 | `--boot <img>` | `dd` this boot.img after the zip. Required to keep Magisk, since the zip writes `boot` itself. |
 | `--wipe` | Factory reset before installing. Needed when coming from a different ROM or Android version. |
 | `--keep-adb` | Stay in TWRP at the end instead of rebooting. |
+| `--backup-dir <dir>` | Where a layout package's boot-chain copy goes (default `./xdplus-backup`). |
 | `-y` | Skip the confirmation prompt. |
 
 A partition-layout package (the release-4 installer from `mkinstall_r4.sh`, or the way back from `mkrestore_r3.sh`) is sent by ADB sideload rather than copied to internal storage, because it erases internal storage. It erases the whole device whatever `--wipe` says, refuses `--boot`, and if TWRP still sees the old partition table after the first pass, reboots to recovery and runs a second pass by itself.
+
+Before sending a layout package it copies the device's boot chain to the PC: the partition table, the preloader, `tee1` and its stock mirror `tee2`, each hashed on the device and checked after the transfer. They go to `./xdplus-backup/<serial>/<time>/` (`--backup-dir` changes it), one folder per run, never overwritten, with `SHA256SUMS` and a `STATE` file saying whether `tee1` was stock. That copy is the way back to the stock TEE, so if it fails nothing is written.
 
 ## Optional: Widevine (Netflix and other DRM video)
 

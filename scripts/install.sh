@@ -16,25 +16,31 @@
 #   --wipe         factory reset (wipe /data + /cache) before installing. Needed
 #                  when coming from another ROM or a different Android version.
 #   --keep-adb     leave the device in recovery at the end instead of rebooting.
+#   --backup-dir <dir>  where the boot-chain copy goes (layout packages only).
 #   -y             don't ask for confirmation.
 #
 # A partition-layout package (the release-4 installer, or the way back to the
 # release-3 layout) is sent by ADB sideload instead: it erases internal storage,
 # so it must not live there. Such a package erases the device whatever --wipe
-# says, and --boot does not apply to it.
+# says, and --boot does not apply to it. Before sending one, the script copies
+# the boot chain (partition table, preloader, tee1, tee2) to this PC, under
+# --backup-dir (default ./xdplus-backup/<serial>/<time>); without that copy
+# there is no way back to the stock TEE, so a failed copy stops the install.
 #
 # This script does NOT flash TWRP and cannot install onto a stock device that has
 # no TWRP. See docs/INSTALL.md for how to get TWRP on via SP Flash Tool first.
 set -uo pipefail
 
+BACKUP_ROOT=./xdplus-backup
 BOOTIMG=""; WIPE=0; ASSUME_YES=0; KEEP_ADB=0; ZIP=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--boot)     BOOTIMG="$2"; shift 2;;
 		--wipe)     WIPE=1; shift;;
 		--keep-adb) KEEP_ADB=1; shift;;
+		--backup-dir) BACKUP_ROOT="$2"; shift 2;;
 		-y|--yes)   ASSUME_YES=1; shift;;
-		-h|--help)  sed -n '2,25p' "$0"; exit 0;;
+		-h|--help)  sed -n '2,30p' "$0"; exit 0;;
 		-*)         echo "unknown option: $1" >&2; exit 2;;
 		*)          ZIP="$1"; shift;;
 	esac
@@ -53,10 +59,12 @@ command -v adb      >/dev/null || die "adb not found. Install android-tools / pl
 command -v fastboot >/dev/null || die "fastboot not found. Install android-tools / platform-tools."
 [ -n "$ZIP" ]  || die "no release zip given. Usage: $0 [options] <release.zip>"
 [ -f "$ZIP" ]  || die "release zip not found: $ZIP"
-unzip -l "$ZIP" 2>/dev/null | grep -q 'META-INF/com/google/android/updater-script' \
+# Listed once into a variable: under pipefail, `unzip | grep -q` can fail on SIGPIPE.
+LISTING=$(unzip -l "$ZIP" 2>/dev/null)
+grep -q 'META-INF/com/google/android/updater-script' <<< "$LISTING" \
 	|| die "$ZIP does not look like a flashable ROM zip (no updater-script)."
 LAYOUT=0
-unzip -l "$ZIP" 2>/dev/null | grep -q ' gpt_layout\.sh$' && LAYOUT=1
+grep -q ' gpt_layout\.sh$' <<< "$LISTING" && LAYOUT=1
 [ "$LAYOUT" -eq 1 ] && [ -n "$BOOTIMG" ] \
 	&& die "--boot does not apply to a partition-layout package."
 if [ -n "$BOOTIMG" ]; then
@@ -141,7 +149,38 @@ sideload_once() {
 		*) echo failed ;;
 	esac
 }
+# Copy the boot chain to the PC: dd to TWRP's RAM, hash there, pull, compare.
+# Every run gets its own folder; nothing is ever overwritten.
+backup_boot_chain() {
+	local serial dir item name src cnt rh lh t1 t2
+	serial=$(adb get-serialno 2>/dev/null | tr -dc 'A-Za-z0-9._-')
+	dir="$BACKUP_ROOT/${serial:-unknown}/$(date +%Y%m%d-%H%M%S)"
+	while [ -e "$dir" ]; do dir="$dir+"; done
+	mkdir -p "$dir" || die "cannot create the backup folder $dir"
+	for item in "gpt /dev/block/mmcblk0 count=34" "boot0 /dev/block/mmcblk0boot0 -" \
+			"tee1 $BYNAME/tee1 -" "tee2 $BYNAME/tee2 -"; do
+		set -- $item; name=$1; src=$2; cnt=$3; [ "$cnt" = - ] && cnt=
+		rh=$(adb shell "dd if=$src of=/tmp/xdbk.$name bs=512 $cnt 2>/dev/null && sha256sum /tmp/xdbk.$name" 2>/dev/null | awk '{print $1}')
+		[ ${#rh} -eq 64 ] || die "could not read $name on the device; nothing was written."
+		adb pull "/tmp/xdbk.$name" "$dir/$name.img" >/dev/null 2>&1
+		lh=$(sha256sum "$dir/$name.img" 2>/dev/null | awk '{print $1}')
+		[ "$rh" = "$lh" ] || die "the copy of $name did not arrive intact; nothing was written. Re-run."
+		echo "$lh  $name.img" >> "$dir/SHA256SUMS"
+	done
+	adb shell 'rm -f /tmp/xdbk.*' >/dev/null 2>&1
+	t1=$(awk '$2 == "tee1.img" {print $1}' "$dir/SHA256SUMS")
+	t2=$(awk '$2 == "tee2.img" {print $1}' "$dir/SHA256SUMS")
+	if [ "$t1" = "$t2" ]; then
+		echo "tee1: stock (identical to its mirror tee2)" > "$dir/STATE"
+	else
+		echo "tee1: not stock (differs from its mirror tee2)" > "$dir/STATE"
+	fi
+	echo "boot chain copied to $dir ($(cat "$dir/STATE")). Keep this folder."
+}
+
 if [ "$LAYOUT" -eq 1 ]; then
+	step "Copying the boot chain to this PC (partition table, preloader, tee1, tee2)"
+	backup_boot_chain
 	step "Sending the package by ADB sideload (several minutes; do not unplug)"
 	verdict=$(sideload_once)
 	if [ "$verdict" = again ]; then
