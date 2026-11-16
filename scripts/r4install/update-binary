@@ -48,6 +48,24 @@ dev=$(getprop ro.product.device) prod=$(getprop ro.build.product)
 cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
 [ -z "$cap" ] || [ "$cap" -ge 30 ] || die "charge the battery to 30 % first (now $cap %)."
 rm -rf "$T"; mkdir -p "$T"
+
+# Internal storage is userdata, which this erases, and the new super covers
+# the old userdata's first gigabytes: a package kept there is copied to RAM.
+on_userdata() {
+	case "$(realpath "$ZIP")" in
+	"$DATA"/* | /sdcard/* | /storage/emulated/*) return 0 ;;
+	esac
+	mountpoint -q "$DATA" 2>/dev/null && [ "$(stat -c %d "$ZIP")" = "$(stat -c %d "$DATA")" ]
+}
+if on_userdata; then
+	need=$(( $(stat -c %s "$ZIP") / 1024 + 256 * 1024 ))
+	free=${XD_TMP_FREE_KB:-$(df -k "$T" | tail -n 1 | awk '{print $4}')}
+	[ "$free" -ge "$need" ] ||
+		die "the package is on internal storage, which this erases, and does not fit in memory: put it on a microSD card or use ADB sideload."
+	ui "Copying the package to memory (internal storage is erased)..."
+	cp "$ZIP" "$T/package.zip" || die "cannot copy the package to memory."
+	ZIP=$T/package.zip
+fi
 unzip -o -q "$ZIP" gpt_layout.sh SHA256SUMS -d "$T" || die "cannot read the package."
 [ "$(want gpt_layout.sh)" = "$(sha "$T/gpt_layout.sh")" ] || die "the package is damaged (gpt_layout.sh)."
 for f in boot.img logo.bin; do
@@ -81,7 +99,8 @@ fi
 
 SUPER=$(pdev super) && [ "$(psize "$SUPER")" -ge "$SUPER_BYTES" ] || {
 	ui "The new partition table is written, but TWRP still sees the old one."
-	ui "Reboot to recovery (Reboot > Recovery) and flash this zip again."
+	ui "Reboot to recovery (Reboot > Recovery) and flash this zip again,"
+	ui "from a microSD card or ADB sideload: internal storage is gone now."
 	exit 1
 }
 BOOT=$(pdev boot) && LOGO=$(pdev logo) && PARA=$(pdev para) && META=$(pdev metadata) &&
