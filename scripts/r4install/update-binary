@@ -7,8 +7,8 @@
 # Order: every check first (the TEE switch's included); then the partition
 # table (written, read back and re-read by the kernel); then userdata is
 # formatted and holds super.img while it is written; boot and logo are read
-# back; then the TEE switch to OP-TEE, when the package carries one (tee1, then
-# the preloader); metadata, xdlog and userdata are formatted last, and the A/B
+# back; LK's 28 MiB kernel limit is lifted (2 bytes of lk, read back); then the
+# TEE switch to OP-TEE, when the package carries one (tee1, then the preloader); metadata, xdlog and userdata are formatted last, and the A/B
 # slot records cleared.
 #
 # For a host dry run, XD_SIM overrides the disk, sysfs and /data paths.
@@ -19,6 +19,12 @@ DATA=${XD_DATA:-/data}
 T=${XD_TMP:-/tmp}/xdr4
 SUPER_BYTES=@SUPER_BYTES@
 BUILD=@BUILD@
+# lk: the MTK header + LK body (the padding after it is not compared), stock
+# and with the gunzip limit raised from 28 to 64 MiB (mov.w r3 immediate).
+LK_SPAN=330996
+LK_STOCK_SHA=3534789fc0d4f73f9dbff98c8fff4a3c4fb2bf1928fea4bb7d3388a1aa2ba345
+LK_KCAP_SHA=31f6d6b9aa670c78c8a9a3fb187aacac5d8eda7a8af051f68399ed39ce684ad2
+LK_PATCH_OFF=131072
 
 ui() { echo "ui_print $*" >&"$OUTFD" 2>/dev/null || echo "$*"; echo "ui_print" >&"$OUTFD" 2>/dev/null; }
 WROTE=
@@ -86,6 +92,14 @@ if unzip -l "$ZIP" 2>/dev/null | grep -q ' tee/switch\.sh$'; then
 	$TEE XDTEE_CHECK=1 bash "$T/tee/switch.sh" 3 "$OUTFD" "" ||
 		die "this device's boot chain is not one the TEE switch knows."
 fi
+# lk: stock (patched below) or already patched; any other build is refused.
+LKDEV=$(pdev lk) || die "the lk partition is missing."
+head -c "$LK_SPAN" "$LKDEV" > "$T/lk.cur"
+case "$(sha "$T/lk.cur")" in
+"$LK_STOCK_SHA") LK=patch ;;
+"$LK_KCAP_SHA") LK=done ;;
+*) die "this device's bootloader (lk) is not one this installer knows." ;;
+esac
 layout=$(bash "$T/gpt_layout.sh" state "$DISK") || die "cannot read the partition table."
 ui "Partition layout: $layout"
 
@@ -145,6 +159,19 @@ put() {	# member device
 }
 put boot.img "$BOOT"
 put logo.bin "$LOGO"
+
+# --- lk: lift the 28 MiB kernel limit ----------------------------------------
+if [ "$LK" = patch ]; then
+	ui "Lifting the bootloader's kernel size limit (lk)..."
+	cp "$T/lk.cur" "$T/lk.new"
+	printf '\x80\x63' | dd of="$T/lk.new" bs=1 seek="$LK_PATCH_OFF" conv=notrunc 2>/dev/null
+	[ "$(sha "$T/lk.new")" = "$LK_KCAP_SHA" ] || die "the patched lk is not the expected image."
+	dd if="$T/lk.new" of="$LKDEV" bs=4096 conv=notrunc,fsync 2>/dev/null
+	if [ "$(head -c "$LK_SPAN" "$LKDEV" | sha256sum | cut -c1-64)" != "$LK_KCAP_SHA" ]; then
+		dd if="$T/lk.cur" of="$LKDEV" bs=4096 conv=notrunc,fsync 2>/dev/null
+		die "lk did not read back; the original was put back."
+	fi
+fi
 
 # --- TEE: stock MediaTek TEE -> OP-TEE ---------------------------------------
 if [ -n "$TEE" ]; then

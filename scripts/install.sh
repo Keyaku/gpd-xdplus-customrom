@@ -26,7 +26,7 @@
 # release-3 layout) is sent by ADB sideload instead: it erases internal storage,
 # so it must not live there. Such a package erases the device whatever --wipe
 # says, and --boot does not apply to it. Before sending one, the script copies
-# the boot chain (partition table, preloader, tee1, tee2) to this PC, under
+# the boot chain (partition table, preloader, tee1, tee2, lk) to this PC, under
 # --backup-dir (default ./xdplus-backup/<serial>/<time>); without that copy
 # there is no way back to the stock TEE, so a failed copy stops the install.
 #
@@ -181,7 +181,7 @@ backup_boot_chain() {
 	while [ -e "$dir" ]; do dir="$dir+"; done
 	mkdir -p "$dir" || die "cannot create the backup folder $dir"
 	for item in "gpt /dev/block/mmcblk0 count=34" "boot0 /dev/block/mmcblk0boot0 -" \
-			"tee1 $BYNAME/tee1 -" "tee2 $BYNAME/tee2 -"; do
+			"tee1 $BYNAME/tee1 -" "tee2 $BYNAME/tee2 -" "lk $BYNAME/lk -"; do
 		set -- $item; name=$1; src=$2; cnt=$3; [ "$cnt" = - ] && cnt=
 		rh=$(adb shell "dd if=$src of=/tmp/xdbk.$name bs=512 $cnt 2>/dev/null && sha256sum /tmp/xdbk.$name" 2>/dev/null | awk '{print $1}')
 		[ ${#rh} -eq 64 ] || die "could not read $name on the device; nothing was written."
