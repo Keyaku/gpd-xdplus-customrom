@@ -10,10 +10,14 @@
 # unsupported" until an engine is installed under /data/vendor/widevine, which
 # init bind-mounts over /vendor/lib64/widevine at boot.
 #
+# Android's policy forbids running code from /data, so the ROM's own SELinux
+# policy cannot let the front load the engine. install therefore also adds a
+# KernelSU module whose only content is that one rule, applied at boot.
+#
 # This script fetches the engine from Microsoft's own copy of it: the arm64
 # vendor image of Windows Subsystem for Android 2407.40000.4.0 (Android 13),
 # served by Microsoft's update service. It range-reads only vendor.vhdx (~23 MB)
-# out of the 1.4 GB package, extracts two libraries with 7-Zip, and refuses them
+# out of the 1.4 GB package, extracts three libraries with 7-Zip, and refuses them
 # unless they match the hashes pinned below.
 #
 # Usage:
@@ -22,7 +26,7 @@
 #   widevine.py remove          delete them from the device
 #
 # Needs python3, 7z (p7zip) and adb. Set ANDROID_SERIAL if several devices are
-# attached. Install and remove need root: adbd running as root, or `su`.
+# attached. Install and remove need KernelSU root: adbd running as root, or `su`.
 # L3 only: software crypto, SD-class streams. Reboot after install or remove.
 
 import html
@@ -41,6 +45,8 @@ from xml.dom import minidom
 ENGINE = {
     "libwvhidl.so": "a7549cf8bd067c6833ebe1e3f2f5d7ac780d3469913ba37a5b7995c344d2a1a7",
     "android.hardware.drm@1.4.so": "22144cf9531bd395d293b62b0cfc958cd196d7cfdf011c0d9bfcd395b47e43b6",
+    # Open-source protobuf the engine links; Android 16's vendor no longer has it.
+    "libprotobuf-cpp-lite-3.9.1.so": "c14b688d655f6122f9b65307b2e4d7a6bfb9059326945d30ef085e2e26d9367d",
 }
 WSA_BUNDLE = "MicrosoftCorporationII.WindowsSubsystemForAndroid_2407.40000.4.0_neutral_~_8wekyb3d8bbwe"
 WSA_ARM64 = "WsaPackage_2407.40000.4.0_ARM64_Release-Nightly.msix"
@@ -58,6 +64,18 @@ TEMPLATES = {
 
 DEVICE_DIR = "/data/vendor/widevine"
 HAL_SERVICE = "vendor.drm-widevine-hal-1-3"
+KSUD = "/data/adb/ksud"
+MODULE_ID = "xdplus_widevine"
+MODULE_PROP = f"""id={MODULE_ID}
+name=XD+ Widevine engine policy
+version=1
+versionCode=1
+author=gpd-xdplus-customrom
+description=Lets the ROM's DRM front load the user-installed Widevine engine from {DEVICE_DIR}.
+"""
+# The engine is labelled widevine_engine_file by the ROM; executing it is the
+# one permission the ROM's build-time policy may not grant.
+SEPOLICY_RULE = "allow hal_drm_widevine widevine_engine_file file execute\n"
 
 
 def die(msg):
@@ -192,21 +210,40 @@ def root_shell(cmd):
     return adb("shell", "su", "-c", f"'{cmd}'")
 
 
+def module_zip():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("module.prop", MODULE_PROP)
+        z.writestr("sepolicy.rule", SEPOLICY_RULE)
+    return buf.getvalue()
+
+
 def install(src):
     for name, digest in ENGINE.items():
         path = os.path.join(src, name)
         if not os.path.isfile(path) or sha256(open(path, "rb").read()).hexdigest() != digest:
             die(f"{path} missing or not the verified engine; run fetch first")
+    if root_shell(f"[ -x {KSUD} ] && echo ok") != "ok":
+        die("KernelSU not found: the engine needs its policy module to load")
     for name in ENGINE:
         adb("push", os.path.join(src, name), f"/data/local/tmp/{name}")
     files = " ".join(ENGINE)
     root_shell(f"mkdir -p {DEVICE_DIR} && cd /data/local/tmp && cp {files} {DEVICE_DIR}/ && rm {files}"
                f" && chmod 0644 {DEVICE_DIR}/* && restorecon -R {DEVICE_DIR}")
+    with tempfile.NamedTemporaryFile(suffix=".zip") as f:
+        f.write(module_zip())
+        f.flush()
+        adb("push", f.name, "/data/local/tmp/xdplus_widevine.zip")
+    out = root_shell(f"{KSUD} module install /data/local/tmp/xdplus_widevine.zip; echo rc=$?;"
+                     " rm /data/local/tmp/xdplus_widevine.zip")
+    if "rc=0" not in out:
+        die(f"KernelSU module install failed:\n{out}")
     print("installed; reboot to load it")
 
 
 def remove():
     root_shell(f"rm -f {' '.join(DEVICE_DIR + '/' + n for n in ENGINE)}")
+    root_shell(f"[ -x {KSUD} ] && {KSUD} module uninstall {MODULE_ID}")
     print("removed; reboot to unload it")
 
 

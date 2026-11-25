@@ -52,7 +52,7 @@ After the way-back package, on a device that runs OP-TEE, it puts the stock TEE 
 
 ## Optional: Widevine (Netflix and other DRM video)
 
-The ROM ships no Widevine engine: it is a closed Google binary we cannot redistribute, so DRM-protected video apps report it as unsupported. If you want it, `widevine.py` fetches one from Microsoft's own servers (the arm64 vendor image of Windows Subsystem for Android, ~23 MB read out of the package), checks it against pinned hashes, and installs it. It needs `python3`, `7z` and root on the device (`su` or adb as root):
+The ROM ships no Widevine engine: it is a closed Google binary we cannot redistribute, so DRM-protected video apps report it as unsupported. If you want it, `widevine.py` fetches one from Microsoft's own servers (the arm64 vendor image of Windows Subsystem for Android, ~23 MB read out of the package), checks it against pinned hashes, and installs it. It needs `python3`, `7z` and KernelSU root on the device (`su` or adb as root): Android does not let the ROM's own security policy run code installed under `/data`, so `install` also adds a small KernelSU module (`xdplus_widevine`) holding just that one permission, and `remove` takes it out again.
 
 ```sh
 ./scripts/widevine.py fetch            # into ./widevine
