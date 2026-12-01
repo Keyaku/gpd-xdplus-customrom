@@ -475,7 +475,7 @@ if [ "$LAYOUT" -eq 1 ]; then
 		exit 0
 	fi
 	step "Rebooting into the system"
-	adb shell twrp reboot system >/dev/null 2>&1
+	reset_from_twrp system
 	echo
 	echo "Done. The first boot after this takes several minutes."
 	exit 0
@@ -532,7 +532,7 @@ if [ "$KEEP_ADB" -eq 1 ]; then
 fi
 
 step "Rebooting into the system"
-adb shell twrp reboot system >/dev/null 2>&1
+reset_from_twrp system
 echo
 echo "Done. First boot after a wipe takes ~1-2 minutes longer than usual."
 echo "If it sits on the boot logo for more than 5 minutes, see docs/INSTALL.md"
