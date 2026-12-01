@@ -145,7 +145,10 @@ BOOT=$(pdev boot) && LOGO=$(pdev logo) && PARA=$(pdev para) && META=$(pdev metad
 [ "$(psize "$LOGO")" -ge "$(unzip -p "$ZIP" logo.bin | wc -c)" ] || die "logo partition too small."
 
 # --- super, through userdata -------------------------------------------------
-umount "$DATA" 2>/dev/null
+# TWRP mounts /data with binds under it (/data/user/0): deepest first.
+data_mounts() { awk -v d="$DATA" '$2 == d || index($2, d "/") == 1 {print $2}' /proc/mounts | sort -r; }
+for m in $(data_mounts); do umount "$m" 2>/dev/null; done
+[ -z "$(data_mounts)" ] || die "cannot unmount $DATA (Unmount it under Mount, then flash again)."
 WROTE=1
 ui "Formatting userdata..."
 mke2fs -t ext4 -F -L userdata "$UDATA" >/dev/null 2>&1 || die "cannot format userdata."

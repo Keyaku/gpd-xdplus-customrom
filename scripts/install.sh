@@ -180,8 +180,11 @@ if ! adb devices | grep -q 'recovery$' && adb devices | grep -q 'device$'; then
 	for _ in $(seq 1 24); do adb devices | grep -q 'recovery$' && break; sleep 5; done
 fi
 if ! adb devices | grep -q 'recovery$'; then
-	# Fallback: release 4 has no fastboot in its bootloader route, release 3 does.
+	# Fallback, release 3 only: on Android 16 the bootloader route reaches no
+	# fastboot and leaves a command in para that LK does not understand.
 	if adb devices | grep -q 'device$'; then
+		rel=$(adb shell getprop ro.build.version.release 2>/dev/null | tr -dc '0-9')
+		[ "${rel:-0}" -lt 16 ] || die "device did not reboot to TWRP. Boot it into recovery manually (power + volume) and re-run."
 		echo "rebooting to bootloader..."
 		adb reboot bootloader 2>/dev/null
 	fi
