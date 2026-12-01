@@ -89,6 +89,14 @@ BYNAME_CANDIDATES="/dev/block/platform/soc/11230000.mmc/by-name /dev/block/platf
 step "Checking prerequisites"
 command -v adb      >/dev/null || die "adb not found. Install android-tools / platform-tools."
 command -v fastboot >/dev/null || die "fastboot not found. Install android-tools / platform-tools."
+command -v timeout  >/dev/null || die "timeout not found. Install coreutils."
+
+# Every adb call is bounded: a hung device must end in an error, not a wait.
+adb() {
+	local t=120
+	case "${1-} ${2-}" in sideload*|push*|pull*|"shell twrp"*|wait-for*) t=1800 ;; esac
+	timeout "$t" adb "$@"
+}
 [ -z "$TEE_BACKUP" ] || [ -d "$TEE_BACKUP" ] || die "--tee-backup: no such folder: $TEE_BACKUP"
 if [ -n "$RECOVERY" ]; then
 	[ -z "$ZIP" ] && [ "$RESTORE_TEE" -eq 0 ] && [ -z "$BOOTIMG" ] && [ "$WIPE" -eq 0 ] \
