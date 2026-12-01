@@ -174,9 +174,15 @@ fi
 
 # --- route to recovery -------------------------------------------------------
 step "Routing device to TWRP recovery"
+if ! adb devices | grep -q 'recovery$' && adb devices | grep -q 'device$'; then
+	echo "device is booted; rebooting to recovery..."
+	adb reboot recovery 2>/dev/null
+	for _ in $(seq 1 24); do adb devices | grep -q 'recovery$' && break; sleep 5; done
+fi
 if ! adb devices | grep -q 'recovery$'; then
+	# Fallback: release 4 has no fastboot in its bootloader route, release 3 does.
 	if adb devices | grep -q 'device$'; then
-		echo "device is booted; rebooting to bootloader..."
+		echo "rebooting to bootloader..."
 		adb reboot bootloader 2>/dev/null
 	fi
 	# The bootloader is locked, so `fastboot flash` is refused — but the OEM
