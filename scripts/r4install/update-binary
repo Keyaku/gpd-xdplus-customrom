@@ -7,7 +7,8 @@
 # Order: every check first (the TEE switch's included); then the partition
 # table (written, read back and re-read by the kernel); then userdata is
 # formatted and holds super.img while it is written; boot and logo are read
-# back; LK's 28 MiB kernel limit is lifted (2 bytes of lk, read back); then the
+# back; lk is patched (kernel limit raised, splash stopped before the kernel
+# starts; read back); then the
 # TEE switch to OP-TEE, when the package carries one (tee1, then the preloader); metadata, xdlog and userdata are formatted last, and the A/B
 # slot records cleared.
 #
@@ -19,12 +20,19 @@ DATA=${XD_DATA:-/data}
 T=${XD_TMP:-/tmp}/xdr4
 SUPER_BYTES=@SUPER_BYTES@
 BUILD=@BUILD@
-# lk: the MTK header + LK body (the padding after it is not compared), stock
-# and with the gunzip limit raised from 28 to 64 MiB (mov.w r3 immediate).
+# lk: the MTK header + LK body (the padding after it is not compared): stock;
+# with the gunzip limit raised from 28 to 64 MiB (mov.w r3 immediate); and with
+# the splash scan-out stopped and SMI larb0 drained before the kernel starts
+# (a fetch left in flight can jam the display until the next reboot).
 LK_SPAN=330996
 LK_STOCK_SHA=3534789fc0d4f73f9dbff98c8fff4a3c4fb2bf1928fea4bb7d3388a1aa2ba345
 LK_KCAP_SHA=31f6d6b9aa670c78c8a9a3fb187aacac5d8eda7a8af051f68399ed39ce684ad2
+LK_FULL_SHA=f871d752953a134b642e089b7e8d871805514127dea03f8066aea9da844a20a4
 LK_PATCH_OFF=131072
+LK_STOP_OFF=108732
+LK_STOP='\x00\x20\x70\x47\x4c\xf2\x2c\x00\xc1\xf2\x00\x40\x00\x21\x01\x60\xbf\xf3\x4f\x8f\x41\xf2\x00\x02\xc1\xf2\x02\x42\x44\xf2\x40\x23\xc0\xf2\x0f\x03\x11\x68\x09\xb1\x01\x3b\xfb\xd1\xe7\xf7\xda\xbd'
+LK_CALL_OFF=132780
+LK_CALL='\xfa\xf7\x08\xf9'
 
 ui() { echo "ui_print $*" >&"$OUTFD" 2>/dev/null || echo "$*"; echo "ui_print" >&"$OUTFD" 2>/dev/null; }
 WROTE=
@@ -96,8 +104,8 @@ fi
 LKDEV=$(pdev lk) || die "the lk partition is missing."
 head -c "$LK_SPAN" "$LKDEV" > "$T/lk.cur"
 case "$(sha "$T/lk.cur")" in
-"$LK_STOCK_SHA") LK=patch ;;
-"$LK_KCAP_SHA") LK=done ;;
+"$LK_STOCK_SHA"|"$LK_KCAP_SHA") LK=patch ;;
+"$LK_FULL_SHA") LK=done ;;
 *) die "this device's bootloader (lk) is not one this installer knows." ;;
 esac
 layout=$(bash "$T/gpt_layout.sh" state "$DISK") || die "cannot read the partition table."
@@ -160,14 +168,16 @@ put() {	# member device
 put boot.img "$BOOT"
 put logo.bin "$LOGO"
 
-# --- lk: lift the 28 MiB kernel limit ----------------------------------------
+# --- lk: kernel limit lifted, splash stopped before the kernel --------------
 if [ "$LK" = patch ]; then
-	ui "Lifting the bootloader's kernel size limit (lk)..."
+	ui "Patching the bootloader (lk)..."
 	cp "$T/lk.cur" "$T/lk.new"
 	printf '\x80\x63' | dd of="$T/lk.new" bs=1 seek="$LK_PATCH_OFF" conv=notrunc 2>/dev/null
-	[ "$(sha "$T/lk.new")" = "$LK_KCAP_SHA" ] || die "the patched lk is not the expected image."
+	printf "$LK_STOP" | dd of="$T/lk.new" bs=1 seek="$LK_STOP_OFF" conv=notrunc 2>/dev/null
+	printf "$LK_CALL" | dd of="$T/lk.new" bs=1 seek="$LK_CALL_OFF" conv=notrunc 2>/dev/null
+	[ "$(sha "$T/lk.new")" = "$LK_FULL_SHA" ] || die "the patched lk is not the expected image."
 	dd if="$T/lk.new" of="$LKDEV" bs=4096 conv=notrunc,fsync 2>/dev/null
-	if [ "$(head -c "$LK_SPAN" "$LKDEV" | sha256sum | cut -c1-64)" != "$LK_KCAP_SHA" ]; then
+	if [ "$(head -c "$LK_SPAN" "$LKDEV" | sha256sum | cut -c1-64)" != "$LK_FULL_SHA" ]; then
 		dd if="$T/lk.cur" of="$LKDEV" bs=4096 conv=notrunc,fsync 2>/dev/null
 		die "lk did not read back; the original was put back."
 	fi
