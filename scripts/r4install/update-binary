@@ -46,6 +46,20 @@ sha() { sha256sum "$1" | cut -c1-64; }
 want() { sed -n "s|^\([0-9a-f]\{64\}\)  $1\$|\1|p" "$T/SHA256SUMS"; }
 
 # PARTNAME -> /dev node, from sysfs: independent of TWRP's by-name links.
+# Every mount point a partition backs, binds included (TWRP mounts /data with
+# /data/user/0 on top, and xdlog as /cache): deepest first.
+dev_mounts() {
+	local d s m
+	d=$(readlink -f "$1")
+	while read -r s m _; do
+		[ -b "$s" ] && [ "$(readlink -f "$s")" = "$d" ] && echo "$m"
+	done < /proc/mounts | sort -r
+}
+unmount_dev() {
+	local m
+	for m in $(dev_mounts "$1"); do umount "$m" 2>/dev/null; done
+	[ -z "$(dev_mounts "$1")" ]
+}
 pdev() {
 	local u
 	for u in "$SYSBLK"/mmcblk0p*/uevent; do
@@ -145,10 +159,7 @@ BOOT=$(pdev boot) && LOGO=$(pdev logo) && PARA=$(pdev para) && META=$(pdev metad
 [ "$(psize "$LOGO")" -ge "$(unzip -p "$ZIP" logo.bin | wc -c)" ] || die "logo partition too small."
 
 # --- super, through userdata -------------------------------------------------
-# TWRP mounts /data with binds under it (/data/user/0): deepest first.
-data_mounts() { awk -v d="$DATA" '$2 == d || index($2, d "/") == 1 {print $2}' /proc/mounts | sort -r; }
-for m in $(data_mounts); do umount "$m" 2>/dev/null; done
-[ -z "$(data_mounts)" ] || die "cannot unmount $DATA (Unmount it under Mount, then flash again)."
+unmount_dev "$UDATA" || die "cannot unmount userdata (Unmount it under Mount, then flash again)."
 WROTE=1
 ui "Formatting userdata..."
 mke2fs -t ext4 -F -L userdata "$UDATA" >/dev/null 2>&1 || die "cannot format userdata."
@@ -196,9 +207,11 @@ fi
 # --- fresh filesystems and slot records --------------------------------------
 ui "Formatting metadata and xdlog, wiping userdata..."
 for p in "$META:metadata" "$XDLOG:xdlog"; do
+	unmount_dev "${p%%:*}" || die "cannot unmount ${p##*:}."
 	mke2fs -t ext4 -F -L "${p##*:}" "${p%%:*}" >/dev/null 2>&1 || die "cannot format ${p##*:}."
 done
 # A wiped userdata is formatted by the first boot, through its encryption.
+unmount_dev "$UDATA" || die "cannot unmount userdata."
 dd if=/dev/zero of="$UDATA" bs=1M count=16 conv=notrunc,fsync 2>/dev/null || die "cannot wipe userdata."
 # A/B slot records at 2 KiB and 32 KiB; the bootloader's environment and the
 # recovery message stay.
