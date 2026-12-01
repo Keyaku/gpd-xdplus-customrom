@@ -21,6 +21,10 @@
 #   --restore-tee  no zip: only put the stock TEE back (see below).
 #   --tee-backup <dir>  the boot-chain copy to restore from (default: the oldest
 #                  usable one under --backup-dir for this device).
+#   --strict-boot  release-4 installer only, off by default: install the boot
+#                  firmware that REFUSES any boot image not signed with the
+#                  project key (see "Strict boot" below).
+#   --recovery <img>  no zip: only replace TWRP with this image (see "Recovery").
 #
 # A partition-layout package (the release-4 installer, or the way back to the
 # release-3 layout) is sent by ADB sideload instead: it erases internal storage,
@@ -36,13 +40,27 @@
 # It runs on the device, read back and rolled back on a mismatch. A device that
 # was never switched is left alone. Release 3 needs the stock TEE.
 #
-# This script does NOT flash TWRP and cannot install onto a stock device that has
-# no TWRP. See docs/INSTALL.md for how to get TWRP on via SP Flash Tool first.
+# Strict boot: by default the device checks each boot image and reports the
+# result to apps, but starts it either way. With --strict-boot it starts only
+# boot images signed with the project key: official updates keep working and
+# KernelSU stays (it is built into the kernel), while a Magisk-patched boot
+# image or a custom kernel is refused and the device then needs a USB rescue.
+# It does not stop someone with a USB cable from replacing the firmware itself.
+# Installing again without the option turns it off.
+#
+# Recovery: --recovery writes a TWRP image to the recovery partition, on its own,
+# never in the same run as a ROM zip: release 4 needs the Android 16 TWRP, which
+# can read its encrypted storage. It first copies the TWRP on the device to this
+# PC, reads the new one back and puts the old one back on a mismatch, then starts
+# the new TWRP once to prove it boots. To go back, run --recovery with that copy.
+#
+# This script cannot install onto a stock device that has no TWRP. See
+# docs/INSTALL.md for how to get TWRP on via SP Flash Tool first.
 set -uo pipefail
 
 BACKUP_ROOT=./xdplus-backup
 TEE_BACKUP=""; RESTORE_TEE=0
-BOOTIMG=""; WIPE=0; ASSUME_YES=0; KEEP_ADB=0; ZIP=""
+BOOTIMG=""; WIPE=0; ASSUME_YES=0; KEEP_ADB=0; ZIP=""; STRICT=0; RECOVERY=
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--boot)     BOOTIMG="$2"; shift 2;;
@@ -51,8 +69,10 @@ while [ $# -gt 0 ]; do
 		--backup-dir) BACKUP_ROOT="$2"; shift 2;;
 		--tee-backup) TEE_BACKUP="$2"; shift 2;;
 		--restore-tee) RESTORE_TEE=1; shift;;
+		--strict-boot) STRICT=1; shift;;
+		--recovery) RECOVERY="$2"; shift 2;;
 		-y|--yes)   ASSUME_YES=1; shift;;
-		-h|--help)  sed -n '2,40p' "$0"; exit 0;;
+		-h|--help)  sed -n '2,58p' "$0"; exit 0;;
 		-*)         echo "unknown option: $1" >&2; exit 2;;
 		*)          ZIP="$1"; shift;;
 	esac
@@ -70,7 +90,22 @@ step "Checking prerequisites"
 command -v adb      >/dev/null || die "adb not found. Install android-tools / platform-tools."
 command -v fastboot >/dev/null || die "fastboot not found. Install android-tools / platform-tools."
 [ -z "$TEE_BACKUP" ] || [ -d "$TEE_BACKUP" ] || die "--tee-backup: no such folder: $TEE_BACKUP"
-if [ "$RESTORE_TEE" -eq 1 ]; then
+if [ -n "$RECOVERY" ]; then
+	[ -z "$ZIP" ] && [ "$RESTORE_TEE" -eq 0 ] && [ -z "$BOOTIMG" ] && [ "$WIPE" -eq 0 ] \
+		|| die "--recovery runs on its own: no zip, --boot, --wipe or --restore-tee."
+	[ -f "$RECOVERY" ] || die "recovery image not found: $RECOVERY"
+	head -c 8 "$RECOVERY" | grep -q 'ANDROID!' || die "$RECOVERY is not an Android boot image (missing ANDROID! magic)."
+	echo "recovery   : $RECOVERY"
+	echo
+	echo "Replaces the TWRP on this device. The current one is copied to this PC first."
+	echo "If the new TWRP did not start, the device would still boot Android, but a"
+	echo "broken recovery can only be rewritten from a PC (SP Flash Tool)."
+	if [ "$ASSUME_YES" -ne 1 ]; then
+		printf 'Continue? [y/N] '
+		read -r ans
+		case "$ans" in y|Y|yes|YES) ;; *) echo "Aborted."; exit 1;; esac
+	fi
+elif [ "$RESTORE_TEE" -eq 1 ]; then
 	[ -z "$ZIP" ] || die "--restore-tee takes no zip."
 	echo "Puts the stock TEE back (tee1 and the preloader) if this device was switched to OP-TEE."
 	if [ "$ASSUME_YES" -ne 1 ]; then
@@ -89,6 +124,11 @@ LAYOUT=0
 grep -q ' gpt_layout\.sh$' <<< "$LISTING" && LAYOUT=1
 [ "$LAYOUT" -eq 1 ] && [ -n "$BOOTIMG" ] \
 	&& die "--boot does not apply to a partition-layout package."
+if [ "$STRICT" -eq 1 ]; then
+	[ "$LAYOUT" -eq 1 ] || die "--strict-boot applies to the release-4 installer package only."
+	unzip -p "$ZIP" tee/tee.conf 2>/dev/null | grep -q '^TEE1_RESULT_STRICT_SHA=[0-9a-f]\{64\}$' \
+		|| die "this package does not carry the strict boot firmware."
+fi
 if [ -n "$BOOTIMG" ]; then
 	[ -f "$BOOTIMG" ] || die "boot image not found: $BOOTIMG"
 	head -c 8 "$BOOTIMG" | grep -q 'ANDROID!' || die "$BOOTIMG is not an Android boot image (missing ANDROID! magic)."
@@ -108,6 +148,15 @@ if [ "$LAYOUT" -eq 1 ]; then
 	echo
 	echo "This package CHANGES THE PARTITION LAYOUT and ERASES EVERYTHING on the device,"
 	echo "internal storage included. Back up first. It is sent by ADB sideload."
+fi
+if [ "$STRICT" -eq 1 ]; then
+	echo
+	echo "STRICT BOOT: the device will start ONLY boot images signed with the project key."
+	echo "  - Official updates keep working; KernelSU root stays."
+	echo "  - A Magisk-patched boot image or a custom kernel will NOT start, and the"
+	echo "    device then needs a USB rescue from a PC."
+	echo "  - It does not stop someone with a USB cable from replacing the firmware."
+	echo "  - Installing again without --strict-boot turns it off."
 fi
 
 if [ "$ASSUME_YES" -ne 1 ]; then
@@ -158,6 +207,14 @@ wait_recovery() {
 sideload_once() {
 	local n0
 	n0=$(adb shell 'wc -l < /tmp/recovery.log' 2>/dev/null | tr -dc 0-9)
+	# The package reads this file; set on every pass, a reboot of TWRP clears it.
+	if [ "$STRICT" -eq 1 ]; then
+		adb shell 'touch /tmp/xdplus-strict-boot' >/dev/null 2>&1
+		[ "$(adb shell '[ -e /tmp/xdplus-strict-boot ] && echo set' 2>/dev/null | tr -d '\r')" = set ] \
+			|| { echo failed; return; }
+	else
+		adb shell 'rm -f /tmp/xdplus-strict-boot' >/dev/null 2>&1
+	fi
 	adb shell twrp sideload >/dev/null 2>&1
 	for _ in $(seq 1 30); do adb devices | grep -q 'sideload$' && break; sleep 2; done
 	adb devices | grep -q 'sideload$' || { echo failed; return; }
@@ -296,6 +353,80 @@ restore_tee() {
 		*) die "no answer from the device. Do not reboot: reconnect it and re-run '$0 --restore-tee', which checks what is on the device before writing." ;;
 	esac
 }
+
+# Copy the recovery partition to the PC, write the new image, read it back.
+write_recovery() {
+	local serial dir part psize isize rh lh nh
+	part="$BYNAME/recovery"
+	psize=$(adb shell "blockdev --getsize64 $part" 2>/dev/null | tr -dc 0-9)
+	isize=$(stat -c %s "$RECOVERY")
+	[ -n "$psize" ] && [ "$isize" -le "$psize" ] \
+		|| die "the image ($isize bytes) does not fit the recovery partition (${psize:-unknown} bytes); nothing was written."
+	serial=$(adb get-serialno 2>/dev/null | tr -dc 'A-Za-z0-9._-')
+	dir="$BACKUP_ROOT/${serial:-unknown}/recovery-$(date +%Y%m%d-%H%M%S)"
+	while [ -e "$dir" ]; do dir="$dir+"; done
+	mkdir -p "$dir" || die "cannot create the backup folder $dir"
+	rh=$(adb shell "dd if=$part of=/tmp/xdrec.old bs=1M 2>/dev/null && sha256sum /tmp/xdrec.old" 2>/dev/null | awk '{print $1}')
+	[ ${#rh} -eq 64 ] || die "could not read the recovery partition; nothing was written."
+	adb pull /tmp/xdrec.old "$dir/recovery.img" >/dev/null 2>&1
+	lh=$(sha256sum "$dir/recovery.img" 2>/dev/null | awk '{print $1}')
+	[ "$rh" = "$lh" ] || die "the copy of the recovery partition did not arrive intact; nothing was written. Re-run."
+	echo "$lh  recovery.img" > "$dir/SHA256SUMS"
+	echo "current TWRP copied to $dir. Keep this folder."
+
+	nh=$(sha256sum "$RECOVERY" | awk '{print $1}')
+	adb push "$RECOVERY" /tmp/xdrec.new >/dev/null 2>&1
+	[ "$(adb shell 'sha256sum /tmp/xdrec.new' 2>/dev/null | awk '{print $1}')" = "$nh" ] \
+		|| die "the image did not arrive intact on the device; nothing was written. Re-run."
+	adb shell "dd if=/tmp/xdrec.new of=$part bs=1M conv=fsync" >/dev/null 2>&1
+	if [ "$(adb shell "dd if=$part bs=1M 2>/dev/null | head -c $isize | sha256sum" 2>/dev/null | awk '{print $1}')" != "$nh" ]; then
+		adb shell "dd if=/tmp/xdrec.old of=$part bs=1M conv=fsync" >/dev/null 2>&1
+		[ "$(adb shell "dd if=$part bs=1M 2>/dev/null | sha256sum" 2>/dev/null | awk '{print $1}')" = "$rh" ] \
+			|| die "the new TWRP did not read back, and neither did the old one. Do not reboot: re-run '$0 --recovery $dir/recovery.img'."
+		die "the new TWRP did not read back; the old one is back in place."
+	fi
+	adb shell 'rm -f /tmp/xdrec.old /tmp/xdrec.new' >/dev/null 2>&1
+	echo "new TWRP written and read back."
+	RECOVERY_BACKUP="$dir/recovery.img"
+}
+
+# Leave TWRP by a kernel reset: its own reboot can hang this device.
+# $1 = recovery to ask LK for recovery next, anything else for the system.
+reset_from_twrp() {
+	local bcb="dd if=/dev/zero of=$BYNAME/para bs=2048 count=1 conv=notrunc"
+	[ "$1" = recovery ] && bcb="$bcb; printf boot-recovery | dd of=$BYNAME/para bs=1 conv=notrunc; printf 'recovery\n' | dd of=$BYNAME/para bs=1 seek=64 conv=notrunc"
+	adb shell "$bcb; sync; (sleep 1; echo b > /proc/sysrq-trigger) &" >/dev/null 2>&1
+	sleep 5
+}
+
+if [ -n "$RECOVERY" ]; then
+	step "Replacing TWRP"
+	write_recovery
+	step "Starting the new TWRP once"
+	reset_from_twrp recovery
+	if ! wait_recovery; then
+		echo
+		echo "The new TWRP did not come up. Start the device normally (hold power): Android"
+		echo "is untouched. Then put the old TWRP back from a PC with SP Flash Tool, using"
+		echo "$RECOVERY_BACKUP"
+		exit 1
+	fi
+	echo "new TWRP is up."
+	BYNAME=""
+	for c in $BYNAME_CANDIDATES; do
+		adb shell "[ -d $c ]" >/dev/null 2>&1 && { BYNAME="$c"; break; }
+	done
+	[ -n "$BYNAME" ] || die "the new TWRP shows no by-name block devices; it is not one for this device. Put the old one back: $0 --recovery $RECOVERY_BACKUP"
+	if [ "$KEEP_ADB" -eq 1 ]; then
+		adb shell "dd if=/dev/zero of=$BYNAME/para bs=2048 count=1 conv=notrunc" >/dev/null 2>&1
+		echo; echo "Done. Device left in TWRP (--keep-adb)."
+		exit 0
+	fi
+	reset_from_twrp system
+	echo
+	echo "Done. The old TWRP is kept in $RECOVERY_BACKUP"
+	exit 0
+fi
 
 if [ "$RESTORE_TEE" -eq 1 ]; then
 	step "Putting the stock TEE back"

@@ -20,6 +20,11 @@
 # stops after every check (nothing written), XDTEE_BACKUP_DIR sets the backup
 # folder and XDTEE_INSTALLER=1 drops the Format Data advice. A payload without
 # vendor.img (VENDOR_SHA empty) leaves vendor alone.
+#
+# Strict boot: with XDTEE_STRICT=1, or the file /tmp/xdplus-strict-boot present
+# (install.sh --strict-boot creates it), the payload's second BL31 is installed
+# instead: the device then starts only boot images signed with the project key.
+# A payload without that variant refuses. XDTEE_STRICT=0 ignores the file.
 
 OUTFD=$2
 ZIP=$3
@@ -49,6 +54,9 @@ else
 	cp -r "$(dirname "$0")/tee" "$W/" || die "no payload"
 fi
 . "$W/tee/tee.conf"
+if [ -z "$XDTEE_STRICT" ] && [ -e "${XDTEE_STRICT_MARK:-/tmp/xdplus-strict-boot}" ]; then
+	XDTEE_STRICT=1
+fi
 
 if [ -n "$XDTEE_ROOT" ]; then
 	BOOT0=$XDTEE_ROOT/boot0
@@ -72,7 +80,13 @@ else
 		die "charge to 50 % or plug in a charger first (battery ${cap:-?} %, $st)"
 fi
 
-say "TEE switch to $TARGET"
+if [ "$XDTEE_STRICT" = 1 ]; then
+	[ -n "$BL31_STRICT_SHA" ] && [ -n "$TEE1_RESULT_STRICT_SHA" ] ||
+		die "strict boot was asked for, but this package does not carry it"
+	say "TEE switch to $TARGET, strict boot: only signed boot images will start"
+else
+	say "TEE switch to $TARGET"
+fi
 
 # --- what is on the device now ---------------------------------------------
 dd if="$BOOT0" of="$W/pl.cur" bs="$PL_SIZE" count=1 2>/dev/null
@@ -90,6 +104,12 @@ dd if="$TEE2" of="$W/tee2.cur" bs=1048576 count=$((TEE_SIZE / 1048576)) 2>/dev/n
 # The shipped bodies must be the ones the hashes below were computed from.
 [ "$(sha "$W/tee/bl31.bin")" = "$BL31_SHA" ] || die "payload bl31.bin is corrupt"
 [ "$(sha "$W/tee/optee.bin")" = "$OPTEE_SHA" ] || die "payload optee.bin is corrupt"
+if [ "$XDTEE_STRICT" = 1 ]; then
+	[ "$(sha "$W/tee/bl31-strict.bin")" = "$BL31_STRICT_SHA" ] || die "payload bl31-strict.bin is corrupt"
+	# From here on the strict BL31 is the body, and its tee1 the expected result.
+	cp "$W/tee/bl31-strict.bin" "$W/tee/bl31.bin"
+	TEE1_RESULT_SHA=$TEE1_RESULT_STRICT_SHA
+fi
 if [ -n "$VENDOR_SHA" ]; then
 	[ "$(sha "$W/tee/vendor.img")" = "$VENDOR_SHA" ] || die "payload vendor.img is corrupt"
 	VSZ=$(stat -c %s "$W/tee/vendor.img")
@@ -181,6 +201,7 @@ echo 1 > "$FORCE_RO" 2>/dev/null || true
 [ "$pl_ok" = 1 ] || die "preloader read-back mismatch; restored the original and aborted"
 
 say "TEE switch to $TARGET complete."
+[ "$XDTEE_STRICT" != 1 ] || say "Strict boot is on: an unsigned or modified boot image will not start."
 [ -n "$XDTEE_INSTALLER" ] ||
 	say "Now use TWRP's Wipe -> Format Data: the TEE changed and the old encryption keys are gone."
 exit 0
